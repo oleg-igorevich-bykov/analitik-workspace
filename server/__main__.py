@@ -4,6 +4,7 @@ import mimetypes
 import os
 from pathlib import Path
 import secrets
+import sys
 import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,6 +14,8 @@ from urllib.parse import quote, urlsplit
 from .agent import PRESETS, verify_model
 from .attachments import MAX_UPLOAD
 from .catalog import GIT, GATEWAY, ROOT, databases
+from .dialog_export import markdown, pdf
+from .exports import filename
 from .profiles import Profiles
 from .workplace import Workplace
 
@@ -70,12 +73,25 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < size <= maximum:
                 raise ValueError("Размер запроса превышает допустимый.")
             data = json.loads(self.rfile.read(size))
+            if path == "/api/session":
+                self.send(200, {**app.session_status(), "boot": self.server.boot})
+                return
+            if path == "/api/base/show":
+                app.show_base()
+                self.send(200, {"ok": True})
+                return
+            if path == "/api/quit":
+                self.send(200, {"ok": True})
+                self.server.quit_requested.set()
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return
             if path == "/api/state":
                 choices = [{"name": name, "connection": f'File="{db["target"]}";' if db["mode"] == "/F"
                             else f'Srvr="{db["target"].rsplit(chr(92), 1)[0]}";Ref="{db["target"].rsplit(chr(92), 1)[1]}";'}
                            for name, db in databases().items() if db["mode"] == "/F" or chr(92) in db["target"]]
                 self.send(200, {"git": GIT, "gateway": GATEWAY, "presets": PRESETS,
-                                "bases": choices, "profile": self.server.profiles.public()})
+                                "bases": choices, "profile": self.server.profiles.public(),
+                                **app.session_status(), "boot": self.server.boot})
                 return
             if path == "/api/stop":
                 self.server.cancel.set()
@@ -94,6 +110,29 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/attach":
                 self.send(200, app.attach(data["thread"], data["name"], data["content"]))
+                return
+            if path in {"/api/threads", "/api/thread", "/api/thread/export"}:
+                if not app.context:
+                    raise ValueError("Выберите проект и базу.")
+                if path == "/api/threads":
+                    self.send(200, app.threads())
+                    return
+                thread_id = data["thread"]
+                thread = app.thread(thread_id)
+                if path == "/api/thread":
+                    self.send(200, thread)
+                    return
+                if not thread["title"]:
+                    raise ValueError("В этом диалоге пока нет сообщений.")
+                turns = app.journal.turns(app.scope, thread_id)
+                if data.get("format") == "md":
+                    self.send(200, markdown(thread, app.context, turns), "text/markdown; charset=utf-8",
+                              filename(thread["title"], "md"))
+                elif data.get("format") == "pdf":
+                    self.send(200, pdf(thread, app.context, turns, lambda item: app.artifact(thread_id, item)),
+                              "application/pdf", filename(thread["title"], "pdf"))
+                else:
+                    raise ValueError("Укажите Markdown или PDF.")
                 return
             if path in {"/api/model/test", "/api/model/apply"}:
                 profile = {k: str(data.get(k, "")).strip() for k in ("preset", "url", "model", "key")}
@@ -124,10 +163,6 @@ class Handler(BaseHTTPRequestHandler):
                     result = {"ok": True}
                 elif not app.context:
                     raise ValueError("Выберите проект и базу.")
-                elif path == "/api/threads":
-                    result = app.threads()
-                elif path == "/api/thread":
-                    result = app.load(data["thread"])[1]
                 elif path == "/api/chat":
                     self.chat(app, data)
                     return
@@ -146,7 +181,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send(400, {"error": str(error)[:850]})
 
     def chat(self, app, data):
-        if not isinstance(data.get("thread"), str) or not isinstance(data.get("question"), str) or not data["question"].strip():
+        if not isinstance(data.get("thread"), str) or (not data.get("resume") and
+                (not isinstance(data.get("question"), str) or not data["question"].strip())):
             raise ValueError("Введите вопрос.")
         if not self.server.profiles.profile:
             raise ValueError("Сначала настройте модель.")
@@ -156,13 +192,19 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
+        connected = True
         def emit(kind, payload):
-            body = json.dumps({"kind": kind, **payload}, ensure_ascii=False)
-            self.wfile.write(f"data: {body}\n\n".encode())
-            self.wfile.flush()
+            nonlocal connected
+            if connected:
+                body = json.dumps({"kind": kind, **payload}, ensure_ascii=False)
+                try:
+                    self.wfile.write(f"data: {body}\n\n".encode())
+                    self.wfile.flush()
+                except OSError:
+                    connected = False
         try:
-            app.answer(data, emit, cancel)
-            emit("done", {})
+            if app.answer(data, emit, cancel) == "done":
+                emit("done", {})
         except InterruptedError:
             emit("stopped", {})
         except (BrokenPipeError, ConnectionResetError):
@@ -171,30 +213,60 @@ class Handler(BaseHTTPRequestHandler):
             emit("error", {"message": str(error)[:850]})
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--no-browser", action="store_true")
-    parser.add_argument("--data-dir", type=Path, default=Path(os.environ.get("LOCALAPPDATA", Path.home())) / "AnalitikWorkspace")
-    args = parser.parse_args()
-    args.data_dir.mkdir(parents=True, exist_ok=True)
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+def worker(args):
+    with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
         server.address = f"http://127.0.0.1:{server.server_port}"
-        server.app = Workplace(args.data_dir / "history.sqlite")
+        session_file = args.run_dir / "session.dpapi" if args.run_dir else None
+        server.app = Workplace(args.data_dir / "history.sqlite", recover=True, session_file=session_file)
         server.profiles = Profiles(args.data_dir)
         server.checked_profile = None
-        server.secret = secrets.token_urlsafe(32)
+        server.secret = os.environ.pop("ANALYTIK_WORKSPACE_SECRET", None) or secrets.token_urlsafe(32)
+        server.boot = secrets.token_hex(12)
         server.cancel = threading.Event()
-        print(server.address, flush=True)
+        server.quit_requested = threading.Event()
+        try:
+            server.app.restore_session()
+        except (OSError, ValueError, KeyError):
+            server.app.sessions.clear()
+        threading.Thread(target=server.app.watch_base, daemon=True).start()
+        if args.run_dir:
+            (args.run_dir / "ready").write_text(server.boot, encoding="ascii")
+        if args.ready_file:
+            args.ready_file.write_text(server.address, encoding="ascii")
+        if sys.stdout:
+            print(server.address, flush=True)
         if not args.no_browser:
             webbrowser.open(server.address)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
-            pass
+            server.quit_requested.set()
         finally:
             server.cancel.set()
             server.app.stopping.set()
-            server.app.logout()
+            if server.quit_requested.is_set():
+                if args.run_dir:
+                    (args.run_dir / "quit").touch()
+                server.app.logout()
+            else:
+                server.app.stop_base()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--port", default=0, type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--run-dir", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--ready-file", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--data-dir", type=Path, default=Path(os.environ.get("LOCALAPPDATA", Path.home())) / "AnalitikWorkspace")
+    args = parser.parse_args()
+    args.data_dir.mkdir(parents=True, exist_ok=True)
+    if args.worker:
+        worker(args)
+    else:
+        from .launcher import supervise
+        supervise(args)
 
 
 if __name__ == "__main__":

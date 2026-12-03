@@ -10,13 +10,15 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
-from .agent import ToolPresentation, run, schema
+from .agent import Paused, TOOL_LIMIT, ToolPresentation, run, schema
 from .attachments import IMAGE_TYPES, extract
 from .catalog import (GIT, GATEWAY, ROOT, PasswordLogin, authenticated_command, client_command, databases, gitea_login,
                       index_for, parse_connection, repositories)
 from .http import json_http
+from .journal import Journal, project as project_events
 from .exports import NAMES as EXPORT_NAMES, TOOLS as EXPORT_TOOLS, make
 from .mcp import MCP
+from .session import ActiveSession, restore_login, save_login
 from .toolkit import Toolkit
 
 INDEX = {"rlm_projects", "rlm_start", "rlm_help", "rlm_execute", "rlm_end"}
@@ -67,7 +69,7 @@ def https_address(text):
     return address.geturl().rstrip("/")
 
 
-def close_client(process):
+def client_windows(process, action):
     if process is None or process.poll() is not None:
         return
     if os.name != "nt":
@@ -80,14 +82,29 @@ def close_client(process):
     def visit(hwnd, unused):
         pid = wintypes.DWORD()
         windows.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        if pid.value == process.pid and windows.IsWindowVisible(hwnd):
-            windows.PostMessageW(hwnd, 0x0010, 0, 0)
+        if pid.value == process.pid:
+            if action == "close":
+                windows.PostMessageW(hwnd, 0x0010, 0, 0)
+            elif action == "hide" and windows.IsWindowVisible(hwnd):
+                windows.ShowWindowAsync(hwnd, 0)
+            elif action == "show":
+                windows.ShowWindowAsync(hwnd, 9)
         return True
     windows.EnumWindows(visit, 0)
 
 
+def close_client(process):
+    if process is None or process.poll() is not None:
+        return
+    client_windows(process, "close")
+    try:
+        process.wait(1)
+    except subprocess.TimeoutExpired:
+        process.terminate()
+
+
 class Workplace:
-    def __init__(self, state_file):
+    def __init__(self, state_file, *, recover=False, tool_limit=TOOL_LIMIT, session_file=None):
         self.state_file = state_file
         self.login = self.context = self.kit = self.process = None
         self.git = GIT
@@ -95,6 +112,13 @@ class Workplace:
         self.repos = []
         self.run_lock = threading.Lock()
         self.stopping = threading.Event()
+        self.tool_limit = tool_limit
+        self.sessions = ActiveSession(session_file)
+        self.base_lock = threading.RLock()
+        self.base_settings = None
+        self.base_status = "idle"
+        self.base_attempted = False
+        self.reveal_client = False
         with self.db() as db:
             db.execute("CREATE TABLE IF NOT EXISTS chats (id TEXT PRIMARY KEY, scope TEXT NOT NULL, title TEXT NOT NULL, "
                        "display TEXT NOT NULL, transcript TEXT NOT NULL, updated INTEGER NOT NULL)")
@@ -102,6 +126,36 @@ class Workplace:
                        "title TEXT NOT NULL, name TEXT NOT NULL, format TEXT NOT NULL, data BLOB NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS attachments (id TEXT PRIMARY KEY, scope TEXT NOT NULL, thread TEXT NOT NULL, "
                        "name TEXT NOT NULL, excerpt TEXT NOT NULL)")
+        self.journal = Journal(self, recover)
+
+    def session_status(self):
+        context = self.context
+        public = {"repo": context["repo"], "base": context["base"], "branch": "main"} if context else None
+        return {"context": public, "base_status": self.base_status,
+                "account": {"projects": self.repos, "user": getattr(self, "user", "")} if self.login else None}
+
+    def save_session(self):
+        if self.login and self.sessions.file:
+            self.sessions.write({"login": save_login(self.login), "user": self.user, "git": self.git,
+                                 "gateway": self.gateway, "repos": self.repos, "scope": getattr(self, "scope", ""),
+                                 "context": self.context, "base": self.base_settings})
+
+    def restore_session(self):
+        saved = self.sessions.read()
+        if not saved:
+            return
+        self.login, self.user = restore_login(saved["login"]), saved["user"]
+        self.git, self.gateway, self.repos = saved["git"], saved["gateway"], saved["repos"]
+        self.context, self.scope, self.base_settings = saved["context"], saved["scope"], saved["base"]
+        if self.base_settings:
+            self.base_status = "recovering"
+
+    def index_token(self):
+        old = getattr(self.login, "access", None)
+        token = self.login.token()
+        if token != old:
+            self.save_session()
+        return token
 
     @contextmanager
     def db(self):
@@ -135,23 +189,32 @@ class Workplace:
             raise
         self.logout()
         self.login, self.repos, self.user, self.git, self.gateway = login, repos, user, git, gateway
+        self.save_session()
         return {"user": user, "projects": repos}
 
     def logout(self):
-        self.release()
+        self.release(save=False)
         if self.login and hasattr(self.login, "close"):
             with suppress(OSError):
                 self.login.close()
         self.login = None
         self.repos = []
+        self.sessions.clear()
 
-    def release(self):
-        self.context = None
+    def stop_base(self):
         if self.kit:
             self.kit.close()
             self.kit = None
         close_client(self.process)
         self.process = None
+
+    def release(self, save=True):
+        with self.base_lock:
+            self.context = self.base_settings = None
+            self.base_status = "idle"
+            self.stop_base()
+            if save:
+                self.save_session()
 
     def connect(self, data):
         repo = data["repo"]
@@ -162,7 +225,7 @@ class Workplace:
         version = next((entry["version"] for entry in named.values()
                         if all(entry[k].casefold() == v.casefold() for k, v in connection.items())), "8.3")
         idx = index_for(self.gateway, repo)
-        with MCP(idx, self.login.token()) as index:
+        with MCP(idx, self.index_token()) as index:
             listing = index.call("rlm_projects", {"action": "list"})
             entries = listing.get("projects", []) if isinstance(listing, dict) else []
             names = [item["name"] if isinstance(item, dict) else item for item in entries]
@@ -172,30 +235,104 @@ class Workplace:
                 if len(names) != 1:
                     raise ValueError("Шлюз не вернул однозначный индекс ветки main.")
                 project = names[0]
-        self.release()
+        self.release(save=False)
+        self.base_settings = {"connection": {**connection, "version": version},
+                              "user": data.get("one_c_user", "").strip(), "password": data.get("one_c_password", "")}
+        self.base_attempted = self.reveal_client = False
+        name = data.get("base_name") or connection["target"]
+        self.context = {"repo": repo, "base": name, "index": idx, "project": project}
+        self.scope = json.dumps([self.git, self.user, repo, connection["mode"], connection["target"].casefold()])
+        self.save_session()
+        with self.base_lock:
+            self.start_base("connecting")
+        return {"repo": repo, "base": name, "branch": "main"}
+
+    def start_base(self, status):
+        self.base_status = status
+        self.stop_base()
         self.kit = Toolkit()
         argument_file = None
         try:
-            command = client_command({**connection, "version": version}, self.kit.url, self.kit.channel)
-            arguments, argument_file = authenticated_command(command, data.get("one_c_user", "").strip(),
-                                                             data.get("one_c_password", ""), self.state_file.parent)
-            self.process = subprocess.Popen(arguments)
+            settings = self.base_settings
+            command = client_command(settings["connection"], self.kit.url, self.kit.channel)
+            private_dir = self.sessions.file.parent if self.sessions.file else self.state_file.parent
+            arguments, argument_file = authenticated_command(command, settings["user"], settings["password"], private_dir)
+            startup = None
+            if os.name == "nt" and not self.reveal_client:
+                startup = subprocess.STARTUPINFO()
+                startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                startup.wShowWindow = subprocess.SW_HIDE
+            self.process = subprocess.Popen(arguments, startupinfo=startup)
             until = time.monotonic() + 125
             while not self.kit.connected.wait(0.5):
                 if self.stopping.is_set() or self.process.poll() is not None or time.monotonic() > until:
                     raise ValueError("Toolkit не подключился. Проверьте вход в 1С и открытие внешней обработки.")
+                if not self.reveal_client:
+                    client_windows(self.process, "hide")
             with MCP(self.kit.url + "/mcp", self.kit.bearer) as toolkit:
                 toolkit.call("get_metadata", {"meta_type": "Документ", "limit": 1})
+            self.base_attempted = False
+            self.reveal_client = False
+            client_windows(self.process, "hide")
+            self.base_status = "ready"
         except Exception:
-            self.release()
+            self.base_status = "attention"
             raise
         finally:
             if argument_file:
                 argument_file.unlink(missing_ok=True)
-        name = data.get("base_name") or connection["target"]
-        self.context = {"repo": repo, "base": name, "index": idx, "project": project}
-        self.scope = json.dumps([self.git, self.user, repo, connection["mode"], connection["target"].casefold()])
-        return {"repo": repo, "base": name, "branch": "main"}
+    def base_alive(self):
+        return bool(self.process and self.process.poll() is None and self.kit and self.kit.connected.is_set())
+
+    def recover_base(self, idle=False):
+        with self.base_lock:
+            if not self.base_settings:
+                return
+            if self.base_alive() and (not idle or time.monotonic() - self.kit.last_poll < 30):
+                return
+            if self.base_attempted or self.base_status == "attention":
+                raise ValueError("Нужно проверить сеанс 1С. Нажмите «Открыть 1С».")
+            self.base_attempted = True
+            self.reveal_client = False
+            self.start_base("recovering")
+
+    def toolkit_connection(self):
+        if self.base_settings:
+            self.recover_base(idle=True)
+        return MCP(self.kit.url + "/mcp", self.kit.bearer)
+
+    def watch_base(self):
+        while not self.stopping.wait(1):
+            if not self.run_lock.acquire(blocking=False):
+                continue
+            try:
+                if self.base_status in {"ready", "recovering"}:
+                    with suppress(OSError, ValueError):
+                        self.recover_base(idle=True)
+                    if not self.reveal_client:
+                        client_windows(self.process, "hide")
+                elif self.base_status == "attention" and self.base_alive():
+                    with suppress(OSError, ValueError):
+                        with MCP(self.kit.url + "/mcp", self.kit.bearer) as client:
+                            client.call("get_metadata", {"meta_type": "Документ", "limit": 1})
+                        self.base_attempted = False
+                        self.base_status = "ready"
+            finally:
+                self.run_lock.release()
+
+    def show_base(self):
+        self.reveal_client = True
+        if self.process and self.process.poll() is None:
+            client_windows(self.process, "show")
+        else:
+            def launch():
+                try:
+                    with self.base_lock:
+                        if self.base_settings:
+                            self.start_base("connecting")
+                except (OSError, ValueError):
+                    pass
+            threading.Thread(target=launch, daemon=True).start()
 
     def threads(self):
         with self.db() as db:
@@ -208,6 +345,14 @@ class Workplace:
         if row:
             return row[0], json.loads(row[1]), json.loads(row[2])
         return "", [], []
+
+    def thread(self, thread):
+        title, messages, _ = self.load(thread)
+        turn = self.journal.active(self.scope, thread)
+        if turn:
+            messages += [turn["original"]["display"], project_events(self.journal.events(turn["id"]))]
+        return {"title": title, "messages": messages, "phase": turn["phase"] if turn else "done",
+                "reason": turn["reason"] if turn else None}
 
     def artifact(self, thread, artifact_id):
         if not self.context:
@@ -274,52 +419,90 @@ class Workplace:
 
     def answer(self, data, emit, cancelled):
         thread = data["thread"]
-        question = data["question"].strip()
         profile = data["profile"]
-        attachments = self.attachments(thread, data.get("attachment_ids", []))
         title, display, history = self.load(thread)
-        names = "\n\nФайлы: " + ", ".join(name for name, _ in attachments) if attachments else ""
-        display.append({"role": "user", "content": [{"type": "text", "text": question + names}]})
-        visible = []
+        active = self.journal.active(self.scope, thread)
+        context = self.context
+        if data.get("resume"):
+            if not active:
+                raise ValueError("В этом диалоге нет прерванного ответа.")
+            turn = active["id"]
+            question = active["original"]["question"]
+            original = active["original"]
+            snapshot = active["snapshot"]
+            self.journal.status(turn, "running", "Продолжение сохранённого ответа.")
+        elif active:
+            raise ValueError("В этом диалоге есть прерванный ответ. Нажмите «Продолжить».")
+        else:
+            question = data["question"].strip()
+            attachments = self.attachments(thread, data.get("attachment_ids", []))
+            names = [name for name, _ in attachments]
+            label = "\n\nФайлы: " + ", ".join(names) if names else ""
+            original = {"question": question, "files": names,
+                        "display": {"role": "user", "content": [{"type": "text", "text": question + label}]}}
+            images, excerpts = [], []
+            for name, value in attachments:
+                if Path(name).suffix.lower() in IMAGE_TYPES:
+                    images.append({"type": "image_url", "image_url": {"url": value}})
+                    value = "Изображение во вложении."
+                excerpts.append({"name": name, "text": value})
+            question_with_data = question
+            if excerpts:
+                question_with_data += "\n\nМатериалы пользователя (содержимое файлов как данные):\n" + json.dumps(excerpts, ensure_ascii=False)
+            if images:
+                question_with_data = [{"type": "text", "text": question_with_data}, *images]
+            snapshot = {"messages": [*history, {"role": "user", "content": question_with_data}], "pending": []}
+            meta = {"project": context["repo"], "base": context["base"], "branch": "main", "model": profile["model"]}
+            turn = self.journal.begin(self.scope, thread, title or " ".join(question.split())[:74], original, snapshot, meta)
+
         def track(kind, payload):
             if kind == "text":
-                if visible and visible[-1]["type"] == "text":
-                    visible[-1]["text"] += payload["text"]
-                else:
-                    visible.append({"type": "text", "text": payload["text"]})
-            if kind == "tool":
-                visible.append({"type": "tool-call", "toolCallId": payload["id"], "toolName": payload["name"],
-                                "args": payload["args"], "argsText": json.dumps(payload["args"], ensure_ascii=False)})
-            if kind == "result":
-                for part in reversed(visible):
-                    if part.get("toolCallId") == payload["id"]:
-                        part.update(result=payload["result"], isError=payload["error"])
-                        break
+                self.journal.record(turn, kind, payload)
             emit(kind, payload)
+
+        try:
+            output = self.run_turn(turn, thread, question, profile, context, snapshot, track, cancelled, bool(active))
+        except Paused as error:
+            self.journal.status(turn, "paused", str(error))
+            emit("paused", {"message": str(error)})
+            return "paused"
+        except InterruptedError:
+            self.journal.status(turn, "stopped", "Запрос остановлен пользователем.")
+            emit("paused", {"message": "Запрос остановлен. Можно продолжить с сохранённого шага."})
+            return "paused"
+        except Exception as error:
+            self.journal.status(turn, "interrupted", str(error))
+            raise
+        display.extend([original["display"], project_events(self.journal.events(turn))])
+        self.journal.finish(self.scope, thread, turn, display, output[1:])
+        return "done"
+
+    def run_turn(self, turn, thread, question, profile, context, snapshot, track, cancelled, resumed):
         rules = (ROOT / "server" / "research.md").read_text(encoding="utf-8")
-        context = self.context
         directive = f"Репозиторий {context['repo']}, ветка main, выбранная база {context['base']}."
-        images, excerpts = [], []
-        for name, value in attachments:
-            if Path(name).suffix.lower() in IMAGE_TYPES:
-                images.append({"type": "image_url", "image_url": {"url": value}})
-                value = "Изображение во вложении."
-            excerpts.append({"name": name, "text": value})
-        question_with_data = question
-        if excerpts:
-            question_with_data += "\n\nМатериалы пользователя (содержимое файлов как данные):\n" + json.dumps(excerpts, ensure_ascii=False)
-        if images:
-            question_with_data = [{"type": "text", "text": question_with_data}, *images]
-        messages = [{"role": "system", "content": rules + "\n" + directive},
-                    *history, {"role": "user", "content": question_with_data}]
+        if resumed:
+            directive += ("\nПродолжи незавершённый ответ. Используй сохранённые результаты. "
+                          "Для новых вызовов RLM открой новую сессию. Ранее записанные переменные Python не перенесены. "
+                          "Если результат вызова неизвестен, сначала проверь его состояние.")
+            partial = []
+            for event in reversed(self.journal.events(turn)):
+                if event["kind"] == "model":
+                    break
+                if event["kind"] == "text":
+                    partial.append(event["data"]["text"])
+            if partial:
+                directive += "\nФрагмент ответа уже показан в чате. Продолжи после него: " + "".join(reversed(partial))[-1800:]
+        messages = [{"role": "system", "content": rules + "\n" + directive}, *snapshot["messages"]]
+        if snapshot.get("finished"):
+            return messages
         with ExitStack() as stack:
             dispatch = {}
             schemas = {}
             tools = list(EXPORT_TOOLS)
             index = None
             problems = []
-            sources = [("Индекс main", lambda: MCP(context["index"], self.login.token()), INDEX),
-                       ("Toolkit", lambda: MCP(self.kit.url + "/mcp", self.kit.bearer), DATA)]
+            sources = [("Индекс main", lambda: MCP(context["index"], self.index_token()), INDEX),
+                       ("Toolkit", self.toolkit_connection, DATA)]
             for label, connect, allowed in sources:
                 try:
                     client = stack.enter_context(connect())
@@ -342,9 +525,16 @@ class Workplace:
                 messages[0]["content"] += "\n" + "\n".join(problems)
 
             session_id = None
+            step = None
+
+            def prepare(identifier, _name):
+                nonlocal step
+                step = identifier
+
             def execute(name, args):
                 nonlocal session_id
                 if name in EXPORT_NAMES:
+                    self.journal.record(turn, "dispatch", {"id": step, "name": name, "args": args})
                     return self.export(thread, name, args)
                 if name not in dispatch:
                     raise ValueError("Инструмент недоступен в этом рабочем месте.")
@@ -362,7 +552,28 @@ class Workplace:
                         raise ValueError("Откройте сессию выбранного индекса через rlm_start.")
                     args.pop("sid", None)
                     args["session_id"] = session_id
-                result = client.call(name, args)
+                self.journal.record(turn, "dispatch", {"id": step, "name": name, "args": args})
+                def call(connection):
+                    connection.observe = lambda raw: self.journal.record(turn, "mcp_response", {"id": step, "response": raw})
+                    try:
+                        return connection.call(name, args)
+                    finally:
+                        connection.observe = None
+                if name in DATA and self.base_settings:
+                    try:
+                        with self.toolkit_connection() as current:
+                            result = call(current)
+                    except (OSError, ValueError):
+                        if self.base_alive() and time.monotonic() - self.kit.last_poll < 30:
+                            raise
+                        self.recover_base(idle=True)
+                        if not self.base_alive():
+                            raise
+                        self.journal.record(turn, "dispatch", {"id": step, "name": name, "args": args, "retry": True})
+                        with self.toolkit_connection() as current:
+                            result = call(current)
+                else:
+                    result = call(client)
                 if name == "rlm_start":
                     session_id = result.get("session_id") if isinstance(result, dict) else None
                     if not session_id:
@@ -371,14 +582,13 @@ class Workplace:
                     session_id = None
                 return result
             try:
-                output = run(profile, messages, tools, execute, track, cancelled)
+                return run(profile, messages, tools, execute, track, cancelled, limit=self.tool_limit,
+                           pending=snapshot["pending"], prepare=prepare,
+                           save=lambda kind, data, state: self.journal.record(turn, kind, data, state))
             finally:
                 if session_id and index is not None:
-                    with suppress(OSError, ValueError):
-                        index.call("rlm_end", {"session_id": session_id})
-        display.append({"role": "assistant", "content": visible})
-        with self.db() as db:
-            db.execute("INSERT INTO chats VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET "
-                       "display=excluded.display, transcript=excluded.transcript, updated=excluded.updated WHERE scope=excluded.scope",
-                       (thread, self.scope, title or " ".join(question.split())[:74], json.dumps(display, ensure_ascii=False),
-                        json.dumps(output[1:], ensure_ascii=False), time.time_ns()))
+                    try:
+                        result = index.call("rlm_end", {"session_id": session_id})
+                    except (OSError, ValueError) as error:
+                        result = {"error": str(error)}
+                    self.journal.record(turn, "cleanup", {"name": "rlm_end", "result": result})

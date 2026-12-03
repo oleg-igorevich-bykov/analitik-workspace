@@ -87,6 +87,12 @@ td,th{border:1px solid var(--line);padding:.4rem .65rem;text-align:left}
 .table-preview{margin:.5rem 0;font-size:.9rem}
 .table-preview th{background:#e5f1ed;white-space:nowrap}
 .table-preview td.numeric{text-align:right;font-variant-numeric:tabular-nums}
+.header-actions{display:flex;flex-wrap:wrap;gap:.45rem;justify-content:flex-end;position:relative}
+.export-menu{position:absolute;right:0;top:calc(100% + .35rem);z-index:2;padding:.4rem;display:flex;gap:.3rem;
+  border:1px solid var(--line);border-radius:9px;background:white;box-shadow:0 4px 18px #12352a19}
+.chat-status{display:flex;align-items:center;gap:.6rem;justify-content:space-between;padding:.5rem .85rem;
+  margin:.35rem .8rem;color:#345254;background:#eff5f3;border:1px solid var(--line);border-radius:8px;font-size:.9rem}
+.chat-status.resume{margin:.5rem auto 1rem;width:min(calc(100% - 1.4rem),48rem)}
 .shade{position:fixed;inset:0;display:grid;place-items:center;background:#172b29a0;padding:1rem;overflow:auto}
 .page-error{margin:.5rem 1rem}
 @media(max-width:710px){.workspace{grid-template-columns:155px minmax(0,1fr)}aside{padding:.6rem}.brand{font-size:.88rem}.new,.change,aside nav button{font-size:.8rem;padding:.4rem}.composer{width:calc(100% - 1rem)}}

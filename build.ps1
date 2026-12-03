@@ -10,7 +10,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Не удалось собрать интерфейс.' }
     } finally { Pop-Location }
     if ($Package) {
-        & python -m PyInstaller --noconfirm --onedir --name 'AnalitikWorkspace' --add-data 'static;static' --add-data 'toolkit;toolkit' --add-data 'server/research.md;server' start.py
+        & python -m PyInstaller --noconfirm --onedir --windowed --name 'AnalitikWorkspace' --add-data 'static;static' --add-data 'toolkit;toolkit' --add-data 'server/research.md;server' start.py
         if ($LASTEXITCODE -ne 0) { throw 'Не удалось упаковать приложение.' }
     }
 } finally { Pop-Location }

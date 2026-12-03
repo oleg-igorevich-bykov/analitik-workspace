@@ -11,6 +11,7 @@ class MCP:
         self.headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json",
                         "Authorization": f"Bearer {token}"}
         self.ids = count(1)
+        self.observe = None
 
     def rpc(self, method, params, notify=False):
         payload = {"jsonrpc": "2.0", "method": method, "params": params}
@@ -62,6 +63,8 @@ class MCP:
 
     def call(self, name, args):
         result = self.rpc("tools/call", {"name": name, "arguments": args})
+        if self.observe:
+            self.observe(result)
         value = result.get("structuredContent")
         if value and set(value) == {"result"}:
             value = value["result"]

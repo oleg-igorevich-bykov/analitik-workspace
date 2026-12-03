@@ -131,7 +131,7 @@ function AssistantMessage() {
   </MessagePrimitive.Root>;
 }
 
-function Chat({thread, initial, onDone, onRunning}) {
+function Chat({thread, initial, onDone, onRunning, onReconnect, locked}) {
   const [draft,setDraft] = useState([]);
   const [posted,setPosted] = useState({});
   const [uploading,setUploading] = useState(false);
@@ -157,6 +157,7 @@ function Chat({thread, initial, onDone, onRunning}) {
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         let pending = "";
+        let terminal = false;
         for (;;) {
           const {value, done} = await reader.read();
           if (done) break;
@@ -180,21 +181,25 @@ function Chat({thread, initial, onDone, onRunning}) {
             } else if (event.kind === "error") {
               content.push({type:"text",text:"**Ошибка запроса.** " + event.message});
               yield {content:[...content], status:{type:"incomplete", reason:"error"}};
+              onDone(thread);
               return;
-            } else if (event.kind === "done") {
-              onDone();
+            } else if (event.kind === "done" || event.kind === "paused" || event.kind === "stopped") {
+              terminal = true;
+              onDone(thread);
             }
             yield {content:[...content]};
           }
         }
+        if (!terminal && !abortSignal.aborted) onReconnect(thread);
       } catch (error) {
         if (abortSignal.aborted) return;
-        yield {content:[...content, {type:"text",text:"**Ошибка запроса.** " + error.message}]};
+        if (error instanceof TypeError) onReconnect(thread);
+        else yield {content:[...content, {type:"text",text:"**Ошибка запроса.** " + error.message}]};
       } finally {
         onRunning(false);
       }
     },
-  }), [thread, onDone, onRunning]);
+  }), [thread, onDone, onRunning, onReconnect]);
   const runtime = useLocalRuntime(adapter, {initialMessages:initial});
   async function attach(event) {
     const files = Array.from(event.target.files);
@@ -225,7 +230,6 @@ function Chat({thread, initial, onDone, onRunning}) {
   }
   const stop = () => {
     api("stop").catch(() => {});
-    runtime.thread.cancelRun();
   };
   return <ChatContext.Provider value={{thread,posted}}><AssistantRuntimeProvider runtime={runtime}>
     <ThreadPrimitive.Root className="thread">
@@ -235,7 +239,7 @@ function Chat({thread, initial, onDone, onRunning}) {
         </div></ThreadPrimitive.Empty>
         <ThreadPrimitive.Messages components={{UserMessage, AssistantMessage}} />
       </ThreadPrimitive.Viewport>
-      <ComposerPrimitive.Root className="composer">
+      {!locked && <ComposerPrimitive.Root className="composer">
         {draft.length > 0 && <ul className="file-chips" aria-label="Файлы в черновике">
           {draft.map(file=><li key={file.id}>{file.name}<button type="button" aria-label={"Убрать "+file.name}
             onClick={()=>updateDraft(draftRef.current.filter(x=>x.id!==file.id))}>×</button></li>)}
@@ -249,7 +253,7 @@ function Chat({thread, initial, onDone, onRunning}) {
           <ThreadPrimitive.If running><button type="button" onClick={stop}>Стоп</button></ThreadPrimitive.If>
           <ThreadPrimitive.If running={false}><ComposerPrimitive.Send disabled={uploading}>Отправить</ComposerPrimitive.Send></ThreadPrimitive.If>
         </div>
-      </ComposerPrimitive.Root>
+      </ComposerPrimitive.Root>}
     </ThreadPrimitive.Root>
   </AssistantRuntimeProvider></ChatContext.Provider>;
 }
@@ -292,7 +296,7 @@ function ModelSettings({presets, profile, save, close}) {
   </section></div>;
 }
 
-function Login({state, account, setAccount, onOpen}) {
+function Login({state, account, setAccount, onOpen, onQuit}) {
   const [form,setForm] = useState({git:state.git, gateway:"", username:"", password:"", otp:""});
   const [repo,setRepo] = useState("");
   const [connection,setConnection] = useState("");
@@ -351,8 +355,11 @@ function Login({state, account, setAccount, onOpen}) {
       </fieldset>
     </form>
     {busy && <p role="status" className="muted">{busy === "connect" ? "Проверяю индекс main и запускаю 1С. Если появится окно 1С, войдите в базу." : "Проверяю вход в Gitea…"}</p>}
+    {(busy === "connect" || (account && error)) && <button type="button" onClick={()=>
+      api("base/show").catch(e=>setError(e.message))}>Открыть 1С</button>}
     {account?.projects.length === 0 && <p>Нет доступных репозиториев.</p>}
     {error && <p role="alert" className="bad">{error}</p>}
+    <button type="button" onClick={onQuit}>Завершить работу</button>
   </section></main>;
 }
 
@@ -361,32 +368,162 @@ function App() {
   const [profile,setProfile] = useState(null), [modelOpen,setModelOpen] = useState(false), [running,setRunning] = useState(false);
   const [threads,setThreads] = useState([]), [thread,setThread] = useState(crypto.randomUUID()), [initial,setInitial] = useState([]);
   const [error,setError] = useState("");
-  useEffect(()=>{api("state").then(next=>{setState(next);setProfile(next.profile);}).catch(e=>setError(e.message));},[]);
+  const [phase,setPhase] = useState("done"), [reason,setReason] = useState("");
+  const [revision,setRevision] = useState(0), [resumeBusy,setResumeBusy] = useState(false);
+  const [offline,setOffline] = useState(false), [baseStatus,setBaseStatus] = useState("idle");
+  const [exportOpen,setExportOpen] = useState(false), [exportBusy,setExportBusy] = useState(false);
+  const [closed,setClosed] = useState(false);
+  const selected = useRef(thread), boot = useRef(null), connectionLost = useRef(false);
+  const scopeKey = useRef("");
+  const choose = React.useCallback(id=>{
+    selected.current=id;setThread(id);
+    if (scopeKey.current) sessionStorage.setItem(scopeKey.current,id);
+  },[]);
+  const load = React.useCallback(async (id, rebuild = true)=>{
+    const detail = await api("thread",{thread:id});
+    if (selected.current !== id) return;
+    setPhase(detail.phase);setReason(detail.reason||"");
+    if (rebuild) {setInitial(detail.messages);setRevision(n=>n+1);}
+  },[]);
   const refresh = React.useCallback(()=>api("threads").then(setThreads).catch(e=>setError(e.message)),[]);
-  const reset = () => {setInitial([]);setThread(crypto.randomUUID());};
+  const terminal = React.useCallback(id=>{
+    refresh();
+    load(id,false).catch(()=>{connectionLost.current=true;setOffline(true);});
+  },[load,refresh]);
+  const reconnect = React.useCallback(()=>{
+    connectionLost.current=true;
+    setOffline(true);
+  },[]);
+  const openContext = React.useCallback((next, user, restore=false)=>{
+    scopeKey.current=JSON.stringify([location.origin,user,next.repo,next.base,next.branch]);
+    const id=(restore && sessionStorage.getItem(scopeKey.current)) || crypto.randomUUID();
+    setInitial([]);setPhase("done");setReason("");setContext(next);choose(id);
+    refresh();
+    if (restore) load(id).catch(e=>setError(e.message));
+  },[choose,load,refresh]);
+  useEffect(()=>{
+    api("state").then(next=>{
+      setState(next);setProfile(next.profile);setBaseStatus(next.base_status);
+      boot.current=next.boot;
+      if(next.account)setAccount(next.account);
+      if(next.context && next.account)openContext(next.context,next.account.user,true);
+    }).catch(e=>setError(e.message));
+  },[openContext]);
+  useEffect(()=>{
+    if (!state || closed)return;
+    let active=true;
+    let polling=false;
+    const timer=setInterval(async ()=>{
+      if (polling)return;
+      polling=true;
+      try {
+        const status=await api("session");
+        if(!active)return;
+        setBaseStatus(status.base_status);
+        if (boot.current!==status.boot || connectionLost.current) {
+          if (context && !status.context) {
+            setContext(null);setAccount(status.account);
+            setError("Сеанс подключения истёк. Войдите, чтобы открыть сохранённый диалог.");
+          } else if (context) {
+            await load(selected.current);
+            await refresh();
+          }
+          boot.current=status.boot;
+          connectionLost.current=false;setOffline(false);
+        } else if (context && phase==="running" && !running && !resumeBusy) {
+          await load(selected.current);
+        }
+      } catch {
+        if(active && context)reconnect();
+      } finally {polling=false;}
+    },1300);
+    return ()=>{active=false;clearInterval(timer);};
+  },[state,context,load,refresh,reconnect,closed,phase,running,resumeBusy]);
+  const reset = () => {setInitial([]);setPhase("done");setReason("");setExportOpen(false);choose(crypto.randomUUID());};
+  async function resume() {
+    setResumeBusy(true);setError("");
+    const current = selected.current;
+    try {
+      const response=await fetch("/api/chat",{method:"POST",headers,body:JSON.stringify({thread:current,resume:true})});
+      if(!response.ok)throw new Error((await response.json()).error);
+      const reader=response.body.getReader();
+      for (;;) {
+        const {done}=await reader.read();
+        if(done)break;
+      }
+      await load(current);
+      await refresh();
+    } catch(e) {
+      if(e instanceof TypeError)reconnect();
+      else setError(e.message);
+    } finally {setResumeBusy(false);}
+  }
+  async function save(format) {
+    setExportBusy(true);setError("");
+    try {
+      const response=await fetch("/api/thread/export",{method:"POST",headers,body:JSON.stringify({thread,format})});
+      if(!response.ok)throw new Error((await response.json()).error);
+      const url=URL.createObjectURL(await response.blob());
+      const encoded=response.headers.get("Content-Disposition")?.split("filename*=UTF-8''")[1];
+      const link=document.createElement("a");
+      link.href=url;link.download=encoded ? decodeURIComponent(encoded) : "Диалог."+format;
+      link.click();setTimeout(()=>URL.revokeObjectURL(url),10000);
+      setExportOpen(false);
+    } catch(e) {setError(e.message);}
+    finally {setExportBusy(false);}
+  }
+  async function quit() {
+    try {await api("quit");setClosed(true);}
+    catch(e){setError(e.message);}
+  }
+  const busy = running || resumeBusy;
+  const paused = ["paused","interrupted","stopped"].includes(phase);
+  if (closed) return <main className="entry" role="status">Приложение завершило работу. Можно закрыть вкладку.</main>;
   if (!state) return <main className="entry" role="status">{error || "Загружаю рабочее место…"}</main>;
   return <>
-    {!context ? <Login state={state} account={account} setAccount={setAccount} onOpen={next=>{
-      setError("");setContext(next);reset();refresh();if (!profile) setModelOpen(true);
+    {!context ? <Login state={state} account={account} setAccount={setAccount} onQuit={quit} onOpen={next=>{
+      setError("");openContext(next,account?.user);if (!profile) setModelOpen(true);
     }} /> : <div className="workspace">
       <aside><div className="brand"><span className="mark small">1С</span>Аналитик</div>
-        <button className="new" disabled={running} onClick={reset}>＋ Новый чат</button>
-        <nav aria-label="История чатов">{threads.map(x=><button key={x.id} disabled={running}
+        <button className="new" disabled={busy || offline} onClick={reset}>＋ Новый чат</button>
+        <nav aria-label="История чатов">{threads.map(x=><button key={x.id} disabled={busy || offline}
           aria-current={x.id === thread ? "page" : undefined} onClick={async ()=>{
-            try {setInitial(await api("thread",{thread:x.id}));setThread(x.id);}
+            try {
+              const detail = await api("thread",{thread:x.id});
+              setInitial(detail.messages);setPhase(detail.phase);setReason(detail.reason||"");
+              setExportOpen(false);choose(x.id);setRevision(n=>n+1);
+            }
             catch(e){setError(e.message);}
           }}>{x.title}</button>)}</nav>
-        <button className="change" disabled={running} onClick={async()=>{
+        <button className="change" disabled={busy || offline} onClick={async()=>{
           try {await api("disconnect");setContext(null);setThreads([]);reset();}
           catch(e){setError(e.message);}
         }}>Сменить проект или базу</button>
+        <button className="change" disabled={busy || offline} onClick={quit}>Завершить работу</button>
       </aside>
       <main className="conversation">
         <header><div><strong>{context.repo} <small>main</small></strong><span>{context.base}</span></div>
-          <button disabled={running} onClick={()=>setModelOpen(true)}>{profile ? profile.model : "Выбрать модель"}</button></header>
+          <div className="header-actions">
+            <button disabled={offline || exportBusy || (!busy && !threads.some(entry=>entry.id===thread))} aria-expanded={exportOpen}
+              onClick={()=>setExportOpen(!exportOpen)}>{exportBusy?"Готовлю файл…":"Сохранить диалог"}</button>
+            {exportOpen && <div className="export-menu"><button onClick={()=>save("md")}>Markdown</button>
+              <button onClick={()=>save("pdf")}>PDF</button></div>}
+            <button disabled={busy} onClick={()=>setModelOpen(true)}>{profile ? profile.model : "Выбрать модель"}</button>
+          </div></header>
+        {offline && <p className="chat-status" role="status">Восстанавливаю связь с сервером. Переписка сохранена.</p>}
+        {baseStatus==="recovering" && <p className="chat-status" role="status">Перезапускаю 1С и проверяю соединение с базой.</p>}
+        {(baseStatus==="recovering" || baseStatus==="attention") && <div className="chat-status">
+          {baseStatus==="attention" && <span>Проверьте вход или открытие Toolkit в 1С.</span>}
+          <button onClick={()=>api("base/show").catch(e=>setError(e.message))}>Открыть 1С</button></div>}
         {error && <p role="alert" className="page-error bad">{error}</p>}
-        {profile ? <Chat key={thread} thread={thread} initial={initial} onDone={refresh} onRunning={setRunning} /> :
+        {profile ? <Chat key={thread+":"+revision} thread={thread} initial={initial} onDone={terminal}
+          onReconnect={reconnect} onRunning={setRunning} locked={offline || paused || resumeBusy || (phase==="running" && !running)} /> :
           <div className="welcome"><h1>Выберите модель</h1><button className="primary" onClick={()=>setModelOpen(true)}>Настроить инференс</button></div>}
+        {(paused || resumeBusy) && <div className="chat-status resume">
+          <span>{resumeBusy ? "Продолжаю с сохранённого шага…" : reason}</span>
+          {resumeBusy ? <button onClick={()=>api("stop").catch(e=>setError(e.message))}>Стоп</button> :
+            <button className="primary" disabled={offline || !profile || running} onClick={resume}>Продолжить</button>}
+        </div>}
       </main></div>}
     {modelOpen && <ModelSettings presets={state.presets} profile={profile}
       save={next=>{setProfile(next);setModelOpen(false);}} close={()=>setModelOpen(false)} />}

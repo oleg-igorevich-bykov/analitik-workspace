@@ -20,6 +20,13 @@ class ToolPresentation:
     display: dict
 
 
+class Paused(Exception):
+    pass
+
+
+TOOL_LIMIT = 12
+
+
 def completion(profile, messages, tools, cancelled, delta):
     url = profile["url"].rstrip("/")
     address = urlsplit(url)
@@ -83,24 +90,39 @@ def schema(name, description, parameters):
     return {"type": "function", "function": {"name": name, "description": description, "parameters": parameters}}
 
 
-def run(profile, messages, tools, execute, emit, cancelled):
+def run(profile, messages, tools, execute, emit, cancelled, *,
+        limit=TOOL_LIMIT, pending=None, save=lambda *_: None, prepare=lambda *_: None):
     messages = list(messages)
-    for _ in range(12):
+    pending = list(pending or [])
+    count = 0
+
+    def checkpoint(kind, payload, finished=False):
+        save(kind, payload, {"messages": messages[1:], "pending": pending, "finished": finished})
+
+    while True:
         if cancelled.is_set():
             raise InterruptedError()
-        answer = completion(profile, messages, tools, cancelled, lambda text: emit("text", {"text": text}) if text else None)
-        messages.append(answer)
-        calls = answer.get("tool_calls") or []
-        if not calls:
-            if not answer.get("content"):
+        if not pending:
+            answer = completion(profile, messages, tools, cancelled,
+                                lambda text: emit("text", {"text": text}) if text else None)
+            calls = answer.get("tool_calls") or []
+            if not calls and not answer.get("content"):
                 raise ValueError("Модель вернула пустой ответ.")
-            return messages
-        for call in calls:
+            if any(not call.get("id") for call in calls) or len({c["id"] for c in calls}) != len(calls):
+                raise ValueError("Модель вернула некорректные идентификаторы вызовов.")
+            messages.append(answer)
+            pending = [{"call": call, "step": secrets.token_hex(12), "started": False} for call in calls]
+            checkpoint("model", {"calls": len(calls)}, finished=not calls)
+            if not pending:
+                return messages
+        while pending:
             if cancelled.is_set():
                 raise InterruptedError()
-            call_id, name = call["id"], call["function"]["name"]
-            if not call_id:
-                raise ValueError("Модель вернула вызов без tool_call_id.")
+            current = pending[0]
+            call, step = current["call"], current["step"]
+            name = call["function"]["name"]
+            if not current["started"] and count >= limit:
+                raise Paused(f"Использовано {count} вызовов инструментов. Можно продолжить с сохранённого шага.")
             raw = call["function"]["arguments"]
             try:
                 args = json.loads(raw or "{}")
@@ -111,22 +133,41 @@ def run(profile, messages, tools, execute, emit, cancelled):
                 failed = True
             else:
                 failed = False
-            emit("tool", {"id": call_id, "name": name, "args": args})
-            try:
+            if current["started"]:
+                result = {"error": "Вызов начат до прерывания, результат неизвестен. Проверь состояние перед повтором."}
+                failed = True
+            else:
+                count += 1
+                current["started"] = True
+                payload = {"id": step, "provider_id": call["id"], "name": name, "args": args}
                 if failed:
-                    raise ValueError(args["error"])
-                result = execute(name, args)
-            except (ValueError, OSError, KeyError, TypeError) as error:
-                result, failed = {"error": str(error)[:800]}, True
+                    payload["invalid_arguments"] = raw
+                checkpoint("tool", payload)
+                emit("tool", payload)
+                prepare(step, name)
+                try:
+                    if failed:
+                        raise ValueError(args["error"])
+                    result = execute(name, args)
+                except (ValueError, OSError, KeyError, TypeError) as error:
+                    result, failed = {"error": str(error)}, True
             shown = result.display if isinstance(result, ToolPresentation) else None
             result = result.message if isinstance(result, ToolPresentation) else result
             output = json.dumps(result, ensure_ascii=False)
+            display = shown if shown is not None else result
+            full = display
             if len(output) > 14500:
-                result = {"truncated": True, "excerpt": output[:14000], "hint": "Уточните фильтр или запросите следующую страницу."}
-                output = json.dumps(result, ensure_ascii=False)
-            emit("result", {"id": call_id, "result": shown if shown is not None else result, "error": failed})
-            messages.append({"role": "tool", "tool_call_id": call_id, "content": output})
-    raise ValueError("Достигнут предел вызовов инструментов. Уточните вопрос, чтобы продолжить.")
+                excerpt = {"truncated": True, "excerpt": output[:14000], "hint": "Уточните фильтр или запросите следующую страницу."}
+                output = json.dumps(excerpt, ensure_ascii=False)
+                if shown is None:
+                    display = excerpt
+            pending.pop(0)
+            messages.append({"role": "tool", "tool_call_id": call["id"], "content": output})
+            payload = {"id": step, "result": display, "error": failed}
+            checkpoint("result", {**payload, "full_result": full})
+            emit("result", payload)
+            if name == "rlm_execute" and failed and "execution call limit exceeded" in str(result).lower():
+                raise Paused("Исчерпан лимит сеанса RLM. Продолжение откроет новый сеанс индекса.")
 
 
 def verify_model(profile, cancelled):

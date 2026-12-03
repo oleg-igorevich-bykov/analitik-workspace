@@ -5,6 +5,7 @@ import json
 import queue
 import secrets
 import threading
+import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
@@ -39,6 +40,7 @@ class Toolkit:
         self.pending = {}
         self.lock = threading.Lock()
         self.connected = threading.Event()
+        self.last_poll = 0
         self.closed = threading.Event()
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.workplace = self
@@ -104,6 +106,7 @@ class Handler(BaseHTTPRequestHandler):
         if parts.path != "/1c/poll" or not self.authorized_channel(q):
             self.reply(404)
             return
+        app.last_poll = time.monotonic()
         app.connected.set()
         try:
             wait = max(0, min(float(q.get("timeout", ["1"])[0]), 2))
