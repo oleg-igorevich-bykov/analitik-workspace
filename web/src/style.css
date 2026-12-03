@@ -93,6 +93,9 @@ td,th{border:1px solid var(--line);padding:.4rem .65rem;text-align:left}
 .chat-status{display:flex;align-items:center;gap:.6rem;justify-content:space-between;padding:.5rem .85rem;
   margin:.35rem .8rem;color:#345254;background:#eff5f3;border:1px solid var(--line);border-radius:8px;font-size:.9rem}
 .chat-status.resume{margin:.5rem auto 1rem;width:min(calc(100% - 1.4rem),48rem)}
+.remember-check{display:flex;align-items:flex-start;gap:.55rem;font-weight:400}
+.remember-check input{width:auto;margin:.32rem 0 0}
+.login-actions{display:flex;flex-wrap:wrap;gap:.55rem;margin-top:.5rem}
 .shade{position:fixed;inset:0;display:grid;place-items:center;background:#172b29a0;padding:1rem;overflow:auto}
 .page-error{margin:.5rem 1rem}
 @media(max-width:710px){.workspace{grid-template-columns:155px minmax(0,1fr)}aside{padding:.6rem}.brand{font-size:.88rem}.new,.change,aside nav button{font-size:.8rem;padding:.4rem}.composer{width:calc(100% - 1rem)}}

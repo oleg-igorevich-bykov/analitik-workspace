@@ -1,5 +1,6 @@
 from contextlib import ExitStack, contextmanager, suppress
 import json
+import ntpath
 import os
 from pathlib import Path
 import re
@@ -8,6 +9,7 @@ import subprocess
 import threading
 import time
 import uuid
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
 from .agent import Paused, TOOL_LIMIT, ToolPresentation, run, schema
@@ -104,7 +106,7 @@ def close_client(process):
 
 
 class Workplace:
-    def __init__(self, state_file, *, recover=False, tool_limit=TOOL_LIMIT, session_file=None):
+    def __init__(self, state_file, *, recover=False, tool_limit=TOOL_LIMIT, session_file=None, credentials_file=None):
         self.state_file = state_file
         self.login = self.context = self.kit = self.process = None
         self.git = GIT
@@ -114,6 +116,10 @@ class Workplace:
         self.stopping = threading.Event()
         self.tool_limit = tool_limit
         self.sessions = ActiveSession(session_file)
+        self.credentials = ActiveSession(credentials_file)
+        self.base_credentials = {}
+        self.sign_in_status = "idle"
+        self.saved_identity = None
         self.base_lock = threading.RLock()
         self.base_settings = None
         self.base_status = "idle"
@@ -131,30 +137,82 @@ class Workplace:
     def session_status(self):
         context = self.context
         public = {"repo": context["repo"], "base": context["base"], "branch": "main"} if context else None
-        return {"context": public, "base_status": self.base_status,
-                "account": {"projects": self.repos, "user": getattr(self, "user", "")} if self.login else None}
+        return {"context": public, "base_status": self.base_status, "sign_in_status": self.sign_in_status,
+                "remembered": bool(self.credentials.file and self.credentials.file.is_file()),
+                "saved_identity": self.saved_identity,
+                "account": self.public_account() if self.login else None}
 
-    def save_session(self):
-        if self.login and self.sessions.file:
-            self.sessions.write({"login": save_login(self.login), "user": self.user, "git": self.git,
-                                 "gateway": self.gateway, "repos": self.repos, "scope": getattr(self, "scope", ""),
-                                 "context": self.context, "base": self.base_settings})
+    def public_account(self):
+        return {"projects": self.repos, "user": getattr(self, "user", ""), "saved_1c": len(self.base_credentials),
+                "git": self.git, "gateway": self.gateway}
+
+    def save_session(self, persist=True):
+        if not self.login or not (self.sessions.file or self.credentials.file):
+            return
+        snapshot = {"login": save_login(self.login), "user": self.user, "git": self.git, "gateway": self.gateway,
+                    "repos": self.repos, "scope": getattr(self, "scope", ""),
+                    "context": self.context, "base": self.base_settings, "bases": self.base_credentials}
+        self.sessions.write(snapshot)
+        if persist:
+            self.credentials.write(snapshot)
 
     def restore_session(self):
         saved = self.sessions.read()
-        if not saved:
-            return
-        self.login, self.user = restore_login(saved["login"]), saved["user"]
+        if saved:
+            self.load_session(saved, restore_login(saved["login"]))
+        else:
+            self.begin_saved_sign_in()
+
+    def load_session(self, saved, login):
+        self.login, self.user = login, saved["user"]
         self.git, self.gateway, self.repos = saved["git"], saved["gateway"], saved["repos"]
+        self.base_credentials = saved.get("bases", {})
+        self.saved_identity = {key: saved[key] for key in ("git", "gateway", "user")}
         self.context, self.scope, self.base_settings = saved["context"], saved["scope"], saved["base"]
+        self.sign_in_status = "idle"
         if self.base_settings:
             self.base_status = "recovering"
+
+    def begin_saved_sign_in(self):
+        if self.login or self.sign_in_status == "checking" or not self.credentials.file or not self.credentials.file.is_file():
+            return
+        self.sign_in_status = "checking"
+        threading.Thread(target=self.restore_saved_sign_in, daemon=True).start()
+
+    def restore_saved_sign_in(self):
+        with self.run_lock:
+            try:
+                saved = self.credentials.read()
+                if not saved:
+                    self.sign_in_status = "idle"
+                    return
+                self.saved_identity = {key: saved[key] for key in ("git", "gateway", "user")}
+                login = restore_login(saved["login"])
+                account, repos = self.gitea_account(saved["git"], login)
+                if account != saved["user"]:
+                    raise ValueError("Учётная запись в Gitea изменилась.")
+            except HTTPError as error:
+                self.sign_in_status = "expired" if error.code in (401, 403) else "offline"
+                return
+            except (ValueError, KeyError):
+                self.sign_in_status = "expired"
+                return
+            except OSError:
+                self.sign_in_status = "offline"
+                return
+            if self.stopping.is_set():
+                return
+            saved["repos"] = repos
+            if saved["context"] and saved["context"]["repo"] not in repos:
+                saved["context"] = saved["base"] = None
+            self.load_session(saved, login)
+            self.save_session()
 
     def index_token(self):
         old = getattr(self.login, "access", None)
         token = self.login.token()
         if token != old:
-            self.save_session()
+            self.save_session(persist=self.base_status not in {"connecting", "attention"})
         return token
 
     @contextmanager
@@ -165,6 +223,12 @@ class Workplace:
                 yield connection
         finally:
             connection.close()
+
+    def gitea_account(self, git, login):
+        token = login.token()
+        scheme = "token" if isinstance(login, PasswordLogin) else "Bearer"
+        user = json_http(git + "/api/v1/user", headers={"Authorization": f"{scheme} {token}"})["login"]
+        return user, repositories(git, token, scheme)
 
     def sign_in(self, data):
         git = https_address(data.get("git", GIT))
@@ -179,27 +243,35 @@ class Workplace:
                 raise ValueError("Введите логин и пароль Gitea.")
             login = PasswordLogin(git, username, password, data.get("otp", "").strip())
         try:
-            token = login.token()
-            scheme = "token" if isinstance(login, PasswordLogin) else "Bearer"
-            user = json_http(git + "/api/v1/user", headers={"Authorization": f"{scheme} {token}"})["login"]
-            repos = repositories(git, token, scheme)
+            user, repos = self.gitea_account(git, login)
         except Exception:
             with suppress(OSError, AttributeError):
                 login.close()
             raise
-        self.logout()
+        remembered = None
+        with suppress(OSError, ValueError):
+            remembered = self.credentials.read()
+        self.logout(forget=False)
         self.login, self.repos, self.user, self.git, self.gateway = login, repos, user, git, gateway
+        self.saved_identity = {"git": git, "gateway": gateway, "user": user}
+        if remembered and (remembered["git"], remembered["user"]) == (git, user):
+            self.base_credentials = remembered.get("bases", {})
         self.save_session()
-        return {"user": user, "projects": repos}
+        return self.public_account()
 
-    def logout(self):
+    def logout(self, forget=True):
         self.release(save=False)
         if self.login and hasattr(self.login, "close"):
             with suppress(OSError):
                 self.login.close()
         self.login = None
         self.repos = []
+        self.base_credentials = {}
+        self.sign_in_status = "idle"
+        self.saved_identity = None
         self.sessions.clear()
+        if forget:
+            self.credentials.clear()
 
     def stop_base(self):
         if self.kit:
@@ -237,15 +309,39 @@ class Workplace:
                 project = names[0]
         self.release(save=False)
         self.base_settings = {"connection": {**connection, "version": version},
-                              "user": data.get("one_c_user", "").strip(), "password": data.get("one_c_password", "")}
+                              **self.base_login(connection, data)}
         self.base_attempted = self.reveal_client = False
         name = data.get("base_name") or connection["target"]
         self.context = {"repo": repo, "base": name, "index": idx, "project": project}
         self.scope = json.dumps([self.git, self.user, repo, connection["mode"], connection["target"].casefold()])
-        self.save_session()
+        self.save_session(persist=False)
         with self.base_lock:
             self.start_base("connecting")
         return {"repo": repo, "base": name, "branch": "main"}
+
+    @staticmethod
+    def base_key(connection):
+        target = connection["target"]
+        normalized = ntpath.normcase(ntpath.normpath(target)) if connection["mode"] == "/F" else target.casefold()
+        return json.dumps([connection["mode"], normalized])
+
+    def base_login(self, connection, data):
+        user = data.get("one_c_user", "").strip()
+        password = data.get("one_c_password", "")
+        if data.get("use_saved_1c") and not (user or password):
+            saved = self.base_credentials.get(self.base_key(connection))
+            if saved:
+                return saved.copy()
+        return {"user": user, "password": password}
+
+    def remember_base(self):
+        settings = self.base_settings
+        key = self.base_key(settings["connection"])
+        if settings["user"]:
+            self.base_credentials[key] = {"user": settings["user"], "password": settings["password"]}
+        else:
+            self.base_credentials.pop(key, None)
+        self.save_session()
 
     def start_base(self, status):
         self.base_status = status
@@ -275,6 +371,7 @@ class Workplace:
             self.reveal_client = False
             client_windows(self.process, "hide")
             self.base_status = "ready"
+            self.remember_base()
         except Exception:
             self.base_status = "attention"
             raise
@@ -317,6 +414,7 @@ class Workplace:
                             client.call("get_metadata", {"meta_type": "Документ", "limit": 1})
                         self.base_attempted = False
                         self.base_status = "ready"
+                        self.remember_base()
             finally:
                 self.run_lock.release()
 

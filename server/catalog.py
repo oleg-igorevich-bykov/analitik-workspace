@@ -91,12 +91,12 @@ class Login:
 
     def update(self, auth):
         self.access = auth["access_token"]
-        self.until = time.monotonic() + int(auth.get("expires_in", 3600))
+        self.expires_at = time.time() + int(auth.get("expires_in", 3600))
         self.refresh_token = auth.get("refresh_token") or self.refresh_token
 
     def token(self):
         with self.lock:
-            if time.monotonic() + 60 >= self.until:
+            if time.time() + 60 >= self.expires_at:
                 if not self.refresh_token:
                     raise ValueError("Сеанс Gitea истёк. Войдите повторно.")
                 self.update(api(self.gateway + "/token", data={"grant_type": "refresh_token", "client_id": self.client_id,

@@ -1,13 +1,15 @@
 import json
 import os
 from pathlib import Path
+import tempfile
+import time
 
 from .catalog import Login, PasswordLogin
 from .profiles import windows_secret
 
 
 class ActiveSession:
-    """A per-launch checkpoint so a replacement worker can reconnect."""
+    """A Windows user-scoped encrypted session or saved account."""
     def __init__(self, file):
         self.file = Path(file) if file else None
 
@@ -19,12 +21,16 @@ class ActiveSession:
     def write(self, value):
         if not self.file:
             return
-        tmp = self.file.with_suffix(".tmp")
+        data = windows_secret(json.dumps(value, ensure_ascii=False).encode(), True)
+        tmp = None
         try:
-            tmp.write_bytes(windows_secret(json.dumps(value, ensure_ascii=False).encode(), True))
+            with tempfile.NamedTemporaryFile(dir=self.file.parent, prefix=self.file.stem + "-", delete=False) as staging:
+                tmp = Path(staging.name)
+                staging.write(data)
             os.replace(tmp, self.file)
         finally:
-            tmp.unlink(missing_ok=True)
+            if tmp:
+                tmp.unlink(missing_ok=True)
 
     def clear(self):
         if self.file:
@@ -35,7 +41,7 @@ def save_login(login):
     if isinstance(login, PasswordLogin):
         return {"method": "password", "access": login.access, "tokens_url": login.tokens_url, "token_id": login.token_id}
     return {"method": "oauth", "access": login.access, "client_id": login.client_id, "gateway": login.gateway,
-            "until": login.until, "refresh_token": login.refresh_token}
+            "expires_at": login.expires_at, "refresh_token": login.refresh_token}
 
 
 def restore_login(details):
@@ -46,5 +52,8 @@ def restore_login(details):
         return login
     login = Login(details["client_id"], {"access_token": details["access"], "refresh_token": details["refresh_token"]},
                   details["gateway"])
-    login.until = details["until"]
+    if "expires_at" in details:
+        login.expires_at = details["expires_at"]
+    else:
+        login.expires_at = time.time() + max(0, details["until"] - time.monotonic())
     return login

@@ -76,6 +76,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/session":
                 self.send(200, {**app.session_status(), "boot": self.server.boot})
                 return
+            if path == "/api/session/restore":
+                app.begin_saved_sign_in()
+                self.send(200, {"ok": True})
+                return
             if path == "/api/base/show":
                 app.show_base()
                 self.send(200, {"ok": True})
@@ -91,6 +95,7 @@ class Handler(BaseHTTPRequestHandler):
                            for name, db in databases().items() if db["mode"] == "/F" or chr(92) in db["target"]]
                 self.send(200, {"git": GIT, "gateway": GATEWAY, "presets": PRESETS,
                                 "bases": choices, "profile": self.server.profiles.public(),
+                                "model_profiles": self.server.profiles.public_profiles(),
                                 **app.session_status(), "boot": self.server.boot})
                 return
             if path == "/api/stop":
@@ -136,16 +141,17 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path in {"/api/model/test", "/api/model/apply"}:
                 profile = {k: str(data.get(k, "")).strip() for k in ("preset", "url", "model", "key")}
-                if not profile["key"] and self.server.profiles.profile:
-                    saved = self.server.profiles.profile
-                    if all(profile[k] == saved[k] for k in ("preset", "url", "model")):
-                        profile["key"] = saved["key"]
+                if profile["preset"] not in PRESETS:
+                    raise ValueError("Выберите известный профиль модели.")
+                saved = self.server.profiles.get(profile["preset"])
+                if not profile["key"] and saved and profile["url"].rstrip("/") == saved["url"].rstrip("/"):
+                    profile["key"] = saved.get("key", "")
                 if path.endswith("/test") or profile != self.server.checked_profile:
                     verify_model(profile, threading.Event())
                     self.server.checked_profile = profile
                 if path.endswith("/apply"):
                     self.server.profiles.apply(profile)
-                self.send(200, {"ok": True})
+                self.send(200, {"ok": True, "model_profiles": self.server.profiles.public_profiles()})
                 return
             if not app.run_lock.acquire(blocking=False):
                 self.send(409, {"error": "Дождитесь завершения текущего запроса."})
@@ -160,6 +166,11 @@ class Handler(BaseHTTPRequestHandler):
                     result = {"ok": True}
                 elif path == "/api/logout":
                     app.logout()
+                    result = {"ok": True}
+                elif path == "/api/credentials/forget":
+                    app.logout()
+                    self.server.profiles.clear()
+                    self.server.checked_profile = None
                     result = {"ok": True}
                 elif not app.context:
                     raise ValueError("Выберите проект и базу.")
@@ -217,7 +228,9 @@ def worker(args):
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
         server.address = f"http://127.0.0.1:{server.server_port}"
         session_file = args.run_dir / "session.dpapi" if args.run_dir else None
-        server.app = Workplace(args.data_dir / "history.sqlite", recover=True, session_file=session_file)
+        credentials_file = args.data_dir / "credentials.dpapi" if os.name == "nt" else None
+        server.app = Workplace(args.data_dir / "history.sqlite", recover=True, session_file=session_file,
+                               credentials_file=credentials_file)
         server.profiles = Profiles(args.data_dir)
         server.checked_profile = None
         server.secret = os.environ.pop("ANALYTIK_WORKSPACE_SECRET", None) or secrets.token_urlsafe(32)
@@ -228,6 +241,7 @@ def worker(args):
             server.app.restore_session()
         except (OSError, ValueError, KeyError):
             server.app.sessions.clear()
+            server.app.begin_saved_sign_in()
         threading.Thread(target=server.app.watch_base, daemon=True).start()
         if args.run_dir:
             (args.run_dir / "ready").write_text(server.boot, encoding="ascii")
@@ -247,7 +261,12 @@ def worker(args):
             if server.quit_requested.is_set():
                 if args.run_dir:
                     (args.run_dir / "quit").touch()
-                server.app.logout()
+                with server.app.base_lock:
+                    if credentials_file:
+                        server.app.stop_base()
+                        server.app.sessions.clear()
+                    else:
+                        server.app.logout()
             else:
                 server.app.stop_base()
 

@@ -258,11 +258,13 @@ function Chat({thread, initial, onDone, onRunning, onReconnect, locked}) {
   </AssistantRuntimeProvider></ChatContext.Provider>;
 }
 
-function ModelSettings({presets, profile, save, close}) {
+function ModelSettings({presets, profile, known, save, close}) {
   const [form, setForm] = useState(profile ? {...profile,key:""} : {...presets.custom, preset:"custom", key:""});
   const [tested, setTested] = useState(Boolean(profile));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const hasSavedKey = known[form.preset]?.has_key && form.url.trim().replace(/\/$/,"") ===
+    known[form.preset].url.replace(/\/$/,"");
   const change = (key, value) => {setTested(false); setError(""); setForm(f => ({...f,[key]:value}));};
   const verify = async () => {
     setBusy(true); setError("");
@@ -274,11 +276,13 @@ function ModelSettings({presets, profile, save, close}) {
     <h2 id="model-title">Настройки модели</h2>
     <fieldset disabled={busy}>
       <label>Провайдер<select value={form.preset} onChange={e => {
-        setTested(false); setError(""); setForm({...presets[e.target.value], preset:e.target.value, key:""});
+        const preset = e.target.value;
+        setTested(false); setError(""); setForm({...presets[preset], ...known[preset], preset, key:""});
       }}>{Object.entries(presets).map(([id,p]) => <option key={id} value={id}>{p.name}</option>)}</select></label>
       <label>Базовый URL<input value={form.url} onChange={e=>change("url",e.target.value)} /></label>
       <label>Имя модели<input value={form.model} onChange={e=>change("model",e.target.value)} /></label>
-      <label>API-ключ<input type="password" value={form.key} onChange={e=>change("key",e.target.value)} /></label>
+      <label>API-ключ<input type="password" value={form.key} placeholder={hasSavedKey?"Используется сохранённый ключ":""}
+        onChange={e=>change("key",e.target.value)} /></label>
     </fieldset>
     {error && <p role="alert" className="bad">{error}</p>}
     {tested && <p role="status" className="good">Модель вызвала инструмент и использовала результат.</p>}
@@ -287,30 +291,36 @@ function ModelSettings({presets, profile, save, close}) {
       <button className="primary" disabled={!tested || busy} onClick={async ()=>{
         setBusy(true);setError("");
         try {
-          await api("model/apply", form);
+          const result=await api("model/apply", form);
           const {key, ...selection} = form;
-          save(selection);
+          save(selection, result.model_profiles);
         } catch(e) {setError(e.message);}
         finally {setBusy(false);}
       }}>Применить</button></div>
   </section></div>;
 }
 
-function Login({state, account, setAccount, onOpen, onQuit}) {
+function Login({state, account, setAccount, onOpen, onQuit, onForget, saved}) {
   const [form,setForm] = useState({git:state.git, gateway:"", username:"", password:"", otp:""});
   const [repo,setRepo] = useState("");
   const [connection,setConnection] = useState("");
   const [baseName,setBaseName] = useState("");
   const [baseUser,setBaseUser] = useState("");
   const [basePassword,setBasePassword] = useState("");
+  const [useSaved,setUseSaved] = useState(true);
   const [busy,setBusy] = useState("");
   const [error,setError] = useState("");
+  const identity = saved.identity;
+  useEffect(()=>{
+    if (identity) setForm(form=>({...form,git:identity.git,gateway:identity.gateway,username:identity.user}));
+  },[identity?.git,identity?.gateway,identity?.user]);
   const update = (key, value) => setForm(f=>({...f,[key]:value}));
   async function action(kind) {
     setBusy(kind);setError("");
     try {
       if (kind === "connect") {
-        onOpen(await api("connect",{repo,connection,base_name:baseName,one_c_user:baseUser,one_c_password:basePassword}));
+        onOpen(await api("connect",{repo,connection,base_name:baseName,one_c_user:baseUser,one_c_password:basePassword,
+          use_saved_1c:Boolean(account?.saved_1c && useSaved)}));
       } else if (kind === "logout") {
         await api("logout"); setAccount(null); setRepo("");
       } else {
@@ -326,7 +336,7 @@ function Login({state, account, setAccount, onOpen, onQuit}) {
     {account ? <div className="identity"><span>{account.user} · Gitea</span>
       <button disabled={Boolean(busy)} onClick={()=>action("logout")}>Выйти</button></div> :
       <form onSubmit={e=>{e.preventDefault();action("password");}}>
-        <fieldset disabled={Boolean(busy)}>
+        <fieldset disabled={Boolean(busy) || saved.status==="checking"}>
           <label>Адрес Gitea<input value={form.git} onChange={e=>update("git",e.target.value)} required /></label>
           {form.git.replace(/\/$/,"") !== state.git && <label>Адрес MCP-шлюза<input value={form.gateway} onChange={e=>update("gateway",e.target.value)} /></label>}
           <div className="two"><label>Логин<input autoComplete="username" value={form.username} onChange={e=>update("username",e.target.value)} required /></label>
@@ -350,7 +360,9 @@ function Login({state, account, setAccount, onOpen, onQuit}) {
         }}><option value="">Подставить путь из списка</option>{state.bases.map(b=><option key={b.name}>{b.name}</option>)}</select></label>}
         <div className="two"><label>Логин 1С<input autoComplete="off" value={baseUser} onChange={e=>setBaseUser(e.target.value)} /></label>
           <label>Пароль 1С<input type="password" autoComplete="off" value={basePassword} onChange={e=>setBasePassword(e.target.value)} /></label></div>
-        <p className="muted credential-hint">При входе через Windows оставьте поля 1С пустыми.</p>
+        {account?.saved_1c > 0 && <label className="remember-check"><input type="checkbox" checked={useSaved}
+          onChange={e=>setUseSaved(e.target.checked)} /> Использовать сохранённый вход 1С, если он есть для этой базы</label>}
+        <p className="muted credential-hint">Чтобы войти через Windows, оставьте поля 1С пустыми и снимите флажок сохранённого входа, если он показан.</p>
         <button className="primary open" disabled={!repo || !connection || (basePassword && !baseUser.trim())}>Открыть чат</button>
       </fieldset>
     </form>
@@ -358,14 +370,22 @@ function Login({state, account, setAccount, onOpen, onQuit}) {
     {(busy === "connect" || (account && error)) && <button type="button" onClick={()=>
       api("base/show").catch(e=>setError(e.message))}>Открыть 1С</button>}
     {account?.projects.length === 0 && <p>Нет доступных репозиториев.</p>}
+    {saved.status==="checking" && <p role="status">Восстанавливаю сохранённый вход в Gitea…</p>}
+    {saved.status==="expired" && <p role="status">Требуется повторный вход в Gitea.</p>}
+    {saved.status==="offline" && <p role="status">Gitea недоступна. <button type="button" onClick={saved.retry}>Повторить вход</button></p>}
     {error && <p role="alert" className="bad">{error}</p>}
-    <button type="button" onClick={onQuit}>Завершить работу</button>
+    <div className="login-actions">
+      <button type="button" onClick={onQuit}>Завершить работу</button>
+      {saved.remembered && <button type="button" disabled={Boolean(busy) || saved.status==="checking"} onClick={onForget}>
+        Забыть учётные данные</button>}
+    </div>
   </section></main>;
 }
 
 function App() {
   const [state,setState] = useState(null), [account,setAccount] = useState(null), [context,setContext] = useState(null);
   const [profile,setProfile] = useState(null), [modelOpen,setModelOpen] = useState(false), [running,setRunning] = useState(false);
+  const [modelProfiles,setModelProfiles] = useState({});
   const [threads,setThreads] = useState([]), [thread,setThread] = useState(crypto.randomUUID()), [initial,setInitial] = useState([]);
   const [error,setError] = useState("");
   const [phase,setPhase] = useState("done"), [reason,setReason] = useState("");
@@ -373,7 +393,10 @@ function App() {
   const [offline,setOffline] = useState(false), [baseStatus,setBaseStatus] = useState("idle");
   const [exportOpen,setExportOpen] = useState(false), [exportBusy,setExportBusy] = useState(false);
   const [closed,setClosed] = useState(false);
+  const [remembered,setRemembered] = useState(false), [signInStatus,setSignInStatus] = useState("idle");
+  const [savedIdentity,setSavedIdentity] = useState(null);
   const selected = useRef(thread), boot = useRef(null), connectionLost = useRef(false);
+  const automatic = useRef(false);
   const scopeKey = useRef("");
   const choose = React.useCallback(id=>{
     selected.current=id;setThread(id);
@@ -404,6 +427,10 @@ function App() {
   useEffect(()=>{
     api("state").then(next=>{
       setState(next);setProfile(next.profile);setBaseStatus(next.base_status);
+      setModelProfiles(next.model_profiles || {});
+      setRemembered(next.remembered || Boolean(next.profile));setSignInStatus(next.sign_in_status || "idle");
+      setSavedIdentity(next.saved_identity);
+      automatic.current=next.sign_in_status==="checking";
       boot.current=next.boot;
       if(next.account)setAccount(next.account);
       if(next.context && next.account)openContext(next.context,next.account.user,true);
@@ -420,6 +447,16 @@ function App() {
         const status=await api("session");
         if(!active)return;
         setBaseStatus(status.base_status);
+        setRemembered(status.remembered || Boolean(profile));
+        setSignInStatus(status.sign_in_status || "idle");
+        setSavedIdentity(status.saved_identity);
+        if (status.account) setAccount(current => current?.user===status.account.user &&
+          current?.saved_1c===status.account.saved_1c && current?.projects.join("\n")===status.account.projects.join("\n")
+          ? current : status.account);
+        if (automatic.current && status.sign_in_status!=="checking") {
+          automatic.current=false;
+          if (!context && status.context && status.account) openContext(status.context,status.account.user,true);
+        }
         if (boot.current!==status.boot || connectionLost.current) {
           if (context && !status.context) {
             setContext(null);setAccount(status.account);
@@ -438,7 +475,7 @@ function App() {
       } finally {polling=false;}
     },1300);
     return ()=>{active=false;clearInterval(timer);};
-  },[state,context,load,refresh,reconnect,closed,phase,running,resumeBusy]);
+  },[state,context,load,refresh,reconnect,closed,phase,running,resumeBusy,openContext,profile]);
   const reset = () => {setInitial([]);setPhase("done");setReason("");setExportOpen(false);choose(crypto.randomUUID());};
   async function resume() {
     setResumeBusy(true);setError("");
@@ -476,12 +513,25 @@ function App() {
     try {await api("quit");setClosed(true);}
     catch(e){setError(e.message);}
   }
+  async function forget() {
+    try {
+      await api("credentials/forget");
+      automatic.current=false;
+      setContext(null);setAccount(null);setProfile(null);setRemembered(false);setSavedIdentity(null);
+      setSignInStatus("idle");setThreads([]);setError("");setModelProfiles({});reset();
+    } catch(e){setError(e.message);}
+  }
+  async function retrySignIn() {
+    try {automatic.current=true;await api("session/restore");setSignInStatus("checking");}
+    catch(e){setError(e.message);}
+  }
   const busy = running || resumeBusy;
   const paused = ["paused","interrupted","stopped"].includes(phase);
   if (closed) return <main className="entry" role="status">Приложение завершило работу. Можно закрыть вкладку.</main>;
   if (!state) return <main className="entry" role="status">{error || "Загружаю рабочее место…"}</main>;
   return <>
-    {!context ? <Login state={state} account={account} setAccount={setAccount} onQuit={quit} onOpen={next=>{
+    {!context ? <Login state={state} account={account} setAccount={setAccount} onQuit={quit} onForget={forget}
+      saved={{remembered,identity:savedIdentity,status:signInStatus,retry:retrySignIn}} onOpen={next=>{
       setError("");openContext(next,account?.user);if (!profile) setModelOpen(true);
     }} /> : <div className="workspace">
       <aside><div className="brand"><span className="mark small">1С</span>Аналитик</div>
@@ -499,6 +549,7 @@ function App() {
           try {await api("disconnect");setContext(null);setThreads([]);reset();}
           catch(e){setError(e.message);}
         }}>Сменить проект или базу</button>
+        {remembered && <button className="change" disabled={busy || offline} onClick={forget}>Забыть учётные данные</button>}
         <button className="change" disabled={busy || offline} onClick={quit}>Завершить работу</button>
       </aside>
       <main className="conversation">
@@ -517,7 +568,8 @@ function App() {
           <button onClick={()=>api("base/show").catch(e=>setError(e.message))}>Открыть 1С</button></div>}
         {error && <p role="alert" className="page-error bad">{error}</p>}
         {profile ? <Chat key={thread+":"+revision} thread={thread} initial={initial} onDone={terminal}
-          onReconnect={reconnect} onRunning={setRunning} locked={offline || paused || resumeBusy || (phase==="running" && !running)} /> :
+          onReconnect={reconnect} onRunning={setRunning}
+          locked={offline || paused || resumeBusy || baseStatus==="recovering" || (phase==="running" && !running)} /> :
           <div className="welcome"><h1>Выберите модель</h1><button className="primary" onClick={()=>setModelOpen(true)}>Настроить инференс</button></div>}
         {(paused || resumeBusy) && <div className="chat-status resume">
           <span>{resumeBusy ? "Продолжаю с сохранённого шага…" : reason}</span>
@@ -525,8 +577,8 @@ function App() {
             <button className="primary" disabled={offline || !profile || running} onClick={resume}>Продолжить</button>}
         </div>}
       </main></div>}
-    {modelOpen && <ModelSettings presets={state.presets} profile={profile}
-      save={next=>{setProfile(next);setModelOpen(false);}} close={()=>setModelOpen(false)} />}
+    {modelOpen && <ModelSettings presets={state.presets} profile={profile} known={modelProfiles}
+      save={(next,known)=>{setProfile(next);setModelProfiles(known||{});setModelOpen(false);}} close={()=>setModelOpen(false)} />}
   </>;
 }
 
