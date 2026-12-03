@@ -8,9 +8,10 @@ import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from .agent import PRESETS, verify_model
+from .attachments import MAX_UPLOAD
 from .catalog import GIT, GATEWAY, ROOT, databases
 from .profiles import Profiles
 from .workplace import Workplace
@@ -20,7 +21,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def send(self, status, data, kind="application/json; charset=utf-8"):
+    def send(self, status, data, kind="application/json; charset=utf-8", name=None):
         if isinstance(data, (dict, list)):
             data = json.dumps(data, ensure_ascii=False).encode()
         self.send_response(status)
@@ -28,7 +29,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; frame-ancestors 'none'; base-uri 'none'")
+        if name:
+            self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(name, safe='')}")
         self.end_headers()
         self.wfile.write(data)
 
@@ -63,7 +66,8 @@ class Handler(BaseHTTPRequestHandler):
         app = self.server.app
         try:
             size = int(self.headers.get("Content-Length", "0"))
-            if not 0 < size < 90_000:
+            maximum = 4 * (MAX_UPLOAD // 3) + 16_384 if path == "/api/attach" else 90_000
+            if not 0 < size <= maximum:
                 raise ValueError("Размер запроса превышает допустимый.")
             data = json.loads(self.rfile.read(size))
             if path == "/api/state":
@@ -76,6 +80,20 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/stop":
                 self.server.cancel.set()
                 self.send(200, {"ok": True})
+                return
+            if path in {"/api/artifact", "/api/artifact/open"}:
+                if path.endswith("/open"):
+                    app.open_artifact(data["thread"], data["id"])
+                    self.send(200, {"ok": True})
+                else:
+                    item = app.artifact(data["thread"], data["id"])
+                    types = {"png": "image/png",
+                             "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                             "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}
+                    self.send(200, item["data"], types[item["format"]], item["name"])
+                return
+            if path == "/api/attach":
+                self.send(200, app.attach(data["thread"], data["name"], data["content"]))
                 return
             if path in {"/api/model/test", "/api/model/apply"}:
                 profile = {k: str(data.get(k, "")).strip() for k in ("preset", "url", "model", "key")}

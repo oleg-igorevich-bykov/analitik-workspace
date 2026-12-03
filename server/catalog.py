@@ -10,6 +10,7 @@ import secrets
 import struct
 import threading
 import time
+import tempfile
 import uuid
 import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -251,3 +252,34 @@ def client_command(db, url, channel):
         raise ValueError("Не найдена обработка " + epf.name)
     opts = f"startup;mode=proxy;url={url};channel={channel};danger_auto_write=false;danger_auto_priv=false;danger_confirm=false"
     return [str(exe), "ENTERPRISE", db["mode"], target, "/Execute", str(epf), "/C", opts]
+
+
+def authenticated_command(command, username, password, directory):
+    """Prepare a one-line 1cv8 response file in the Windows user's data directory."""
+    if not username:
+        if password:
+            raise ValueError("Введите логин 1С для указанного пароля.")
+        return command, None
+    def quoted(value):
+        if any(ch in value for ch in "\x00\r\n"):
+            raise ValueError("Недопустимый символ в параметрах запуска 1С.")
+        return '"' + value.replace('"', '""') + '"'
+    exe, mode, *args = command
+    tokens = []
+    for key, value in zip(args[::2], args[1::2]):
+        tokens.extend([key, quoted(value)])
+    line = " ".join([mode, *tokens, "/N", quoted(username), "/P", quoted(password)])
+    try:
+        encoded = line.encode("mbcs", errors="strict")
+    except UnicodeError:
+        raise ValueError("Кодировка Windows не поддерживает один из символов параметров 1С.") from None
+    with tempfile.NamedTemporaryFile(prefix="1c-login-", suffix=".tmp", dir=directory, delete=False) as file:
+        try:
+            file.write(encoded)
+        except OSError:
+            file.close()
+            Path(file.name).unlink(missing_ok=True)
+            raise
+    argument_file = Path(file.name)
+    import subprocess
+    return subprocess.list2cmdline([exe]) + f' /@"{argument_file}"', argument_file

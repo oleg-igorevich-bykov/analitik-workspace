@@ -1,7 +1,7 @@
-import React, {useEffect, useMemo, useState} from "react";
+import React, {createContext, useContext, useEffect, useMemo, useRef, useState} from "react";
 import {createRoot} from "react-dom/client";
 import {AssistantRuntimeProvider, ThreadPrimitive, MessagePrimitive, ComposerPrimitive,
-  ActionBarPrimitive, useLocalRuntime} from "@assistant-ui/react";
+  ActionBarPrimitive, useAuiState, useLocalRuntime} from "@assistant-ui/react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import "./style.css";
@@ -12,7 +12,10 @@ const toolLabels = {
   rlm_projects: "Список проектов в индексе", rlm_start: "Открытие индекса main", rlm_help: "Описание поиска",
   rlm_execute: "Поиск по коду и метаданным", rlm_end: "Закрытие сеанса индекса",
   get_metadata: "Чтение метаданных 1С", execute_query: "Чтение данных 1С",
+  create_word: "Создание документа Word", create_excel: "Создание книги Excel",
+  create_chart: "Построение диаграммы", create_flowchart: "Построение блок-схемы", create_table: "Подготовка таблицы",
 };
+const ChatContext = createContext(null);
 
 async function api(path, data = {}) {
   const response = await fetch("/api/" + path, {method: "POST", headers, body: JSON.stringify(data)});
@@ -26,7 +29,79 @@ const Text = ({text}) => <Markdown remarkPlugins={[remarkGfm]} skipHtml componen
     ? <a href={href} target="_blank" rel="noreferrer">{children}</a> : <span>{children}</span>,
 }}>{text}</Markdown>;
 
+function DataTable({headers: columns, rows, row_count}) {
+  return <div className="table-preview">
+    <table><thead><tr>{columns.map((value,i)=><th scope="col" key={i}>{value}</th>)}</tr></thead>
+      <tbody>{rows.map((row,i)=><tr key={i}>{row.map((value,j)=>
+        <td key={j} className={typeof value === "number" ? "numeric" : ""}>{value == null ? "" : String(value)}</td>)}</tr>)}</tbody>
+    </table>
+    {row_count > rows.length && <p className="muted">В предпросмотре {rows.length} из {row_count} строк.</p>}
+  </div>;
+}
+
+function ArtifactImage({id, title}) {
+  const {thread} = useContext(ChatContext);
+  const [preview,setPreview] = useState("");
+  const [error,setError] = useState("");
+  useEffect(() => {
+    const abort = new AbortController();
+    let url;
+    fetch("/api/artifact", {method:"POST",headers,body:JSON.stringify({thread,id}),signal:abort.signal})
+      .then(async response=>{
+        if (!response.ok) throw new Error((await response.json()).error);
+        const blob = await response.blob();
+        if (!abort.signal.aborted) {
+          url = URL.createObjectURL(blob);
+          setPreview(url);
+        }
+      })
+      .catch(e=>{if (!abort.signal.aborted) setError(e.message);});
+    return () => {abort.abort();if(url)URL.revokeObjectURL(url);};
+  },[thread,id]);
+  return error ? <p className="bad" role="alert">{error}</p> :
+    preview ? <img className="artifact-image" src={preview} alt={title} /> : <p className="muted">Загружаю предпросмотр…</p>;
+}
+
+function ArtifactCard({item}) {
+  const {thread} = useContext(ChatContext);
+  const [error,setError] = useState("");
+  const [opening,setOpening] = useState(false);
+  const openLabel = {docx:"Открыть в Word",xlsx:"Открыть в Excel",png:"Открыть изображение"}[item.format];
+  async function open() {
+    setError("");setOpening(true);
+    try {await api("artifact/open",{thread,id:item.artifact_id});}
+    catch(e){setError(e.message);}
+    finally{setOpening(false);}
+  }
+  return <section className="artifact-card" aria-label={item.title}>
+    <div className="artifact-header"><div>
+      <strong>{item.title}</strong>
+      {item.filename && <span className="muted">{item.filename}</span>}
+    </div>{openLabel && <button type="button" onClick={open} disabled={opening}>{openLabel}</button>}</div>
+    {error && <p className="bad" role="alert">{error}</p>}
+    {item.format === "table" && <DataTable headers={item.headers} rows={item.rows} />}
+    {item.format === "png" && <ArtifactImage id={item.artifact_id} title={item.title} />}
+    {item.format === "docx" && <details className="artifact-preview"><summary>Предпросмотр Word</summary>
+      {item.preview.map((block,i)=>{
+        if (block.kind==="table") return <DataTable key={i} {...block} />;
+        if (block.kind==="image") return <figure key={i}><ArtifactImage id={block.artifact_id} title={block.text||"Схема в документе"} />
+          {block.text && <figcaption>{block.text}</figcaption>}</figure>;
+        if (block.kind==="heading") return <h3 key={i}>{block.text}</h3>;
+        return <p key={i}>{block.text}</p>;
+      })}
+    </details>}
+    {item.format === "xlsx" && <details className="artifact-preview"><summary>Предпросмотр Excel</summary>
+      {item.preview.map(sheet=><section key={sheet.name}>
+        <h3>{sheet.name}</h3>
+        {sheet.artifact_id ? <ArtifactImage id={sheet.artifact_id} title={sheet.name} /> : <DataTable {...sheet} />}
+        {!!sheet.chart_count && <p className="muted">Редактируемых диаграмм на листе: {sheet.chart_count}</p>}
+      </section>)}
+    </details>}
+  </section>;
+}
+
 function Tool({toolName, args, result, isError, status}) {
+  if (toolName.startsWith("create_") && result?.artifact) return <ArtifactCard item={result.artifact} />;
   const finished = result !== undefined;
   return <details className="tool">
     <summary><span className="tool-icon" aria-hidden="true">⚙</span>{toolLabels[toolName] || toolName}
@@ -39,7 +114,13 @@ function Tool({toolName, args, result, isError, status}) {
 }
 
 function UserMessage() {
-  return <MessagePrimitive.Root className="message user"><MessagePrimitive.Parts components={{Text}} /></MessagePrimitive.Root>;
+  const {posted} = useContext(ChatContext);
+  const id = useAuiState(s=>s.message.id);
+  return <MessagePrimitive.Root className="message user"><MessagePrimitive.Parts components={{Text}} />
+    {posted[id]?.length > 0 && <ul className="file-chips" aria-label="Вложения">
+      {posted[id].map(file=><li key={file.id}>{file.name}</li>)}
+    </ul>}
+  </MessagePrimitive.Root>;
 }
 
 function AssistantMessage() {
@@ -51,14 +132,27 @@ function AssistantMessage() {
 }
 
 function Chat({thread, initial, onDone, onRunning}) {
+  const [draft,setDraft] = useState([]);
+  const [posted,setPosted] = useState({});
+  const [uploading,setUploading] = useState(false);
+  const [uploadError,setUploadError] = useState("");
+  const draftRef = useRef([]);
+  const fileInput = useRef(null);
+  const updateDraft = list => {draftRef.current=list;setDraft(list);};
   const adapter = useMemo(() => ({
     async *run({messages, abortSignal}) {
-      const question = messages.at(-1).content.filter(p => p.type === "text").map(p => p.text).join("\n");
+      const message = messages.at(-1);
+      const question = message.content.filter(p => p.type === "text").map(p => p.text).join("\n");
+      const files = draftRef.current;
+      if (files.length) {
+        setPosted(items=>({...items,[message.id]:files}));
+        updateDraft([]);
+      }
       const content = [];
       onRunning(true);
       try {
         const response = await fetch("/api/chat", {method:"POST", headers,
-          body:JSON.stringify({thread, question}), signal:abortSignal});
+          body:JSON.stringify({thread, question, attachment_ids:files.map(file=>file.id)}), signal:abortSignal});
         if (!response.ok) throw new Error((await response.json()).error);
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
@@ -102,11 +196,38 @@ function Chat({thread, initial, onDone, onRunning}) {
     },
   }), [thread, onDone, onRunning]);
   const runtime = useLocalRuntime(adapter, {initialMessages:initial});
+  async function attach(event) {
+    const files = Array.from(event.target.files);
+    event.target.value = "";
+    if (!files.length) return;
+    if (files.length + draftRef.current.length > 5) {
+      setUploadError("Можно прикрепить до 5 файлов за сообщение.");
+      return;
+    }
+    setUploading(true);setUploadError("");
+    try {
+      for (const file of files) {
+        if (file.size > 6 * 1024 * 1024) throw new Error("Размер файла превышает 6 МиБ.");
+        const content = await new Promise((resolve,reject)=>{
+          const reader = new FileReader();
+          reader.onload=()=>resolve(reader.result.split(",")[1]);
+          reader.onerror=()=>reject(new Error("Не удалось прочитать файл."));
+          reader.readAsDataURL(file);
+        });
+        const added = await api("attach",{thread,name:file.name,content});
+        updateDraft([...draftRef.current,added]);
+      }
+      if (!runtime.thread.composer.getState().text.trim()) {
+        runtime.thread.composer.setText("Разбери прикреплённые файлы.");
+      }
+    } catch(e) {setUploadError(e.message);}
+    finally {setUploading(false);}
+  }
   const stop = () => {
     api("stop").catch(() => {});
     runtime.thread.cancelRun();
   };
-  return <AssistantRuntimeProvider runtime={runtime}>
+  return <ChatContext.Provider value={{thread,posted}}><AssistantRuntimeProvider runtime={runtime}>
     <ThreadPrimitive.Root className="thread">
       <ThreadPrimitive.Viewport className="viewport">
         <ThreadPrimitive.Empty><div className="welcome"><div className="mark">1С</div>
@@ -115,12 +236,22 @@ function Chat({thread, initial, onDone, onRunning}) {
         <ThreadPrimitive.Messages components={{UserMessage, AssistantMessage}} />
       </ThreadPrimitive.Viewport>
       <ComposerPrimitive.Root className="composer">
-        <ComposerPrimitive.Input placeholder="Сообщение аналитику" rows={1} aria-label="Сообщение аналитику" />
-        <ThreadPrimitive.If running><button type="button" onClick={stop}>Стоп</button></ThreadPrimitive.If>
-        <ThreadPrimitive.If running={false}><ComposerPrimitive.Send>Отправить</ComposerPrimitive.Send></ThreadPrimitive.If>
+        {draft.length > 0 && <ul className="file-chips" aria-label="Файлы в черновике">
+          {draft.map(file=><li key={file.id}>{file.name}<button type="button" aria-label={"Убрать "+file.name}
+            onClick={()=>updateDraft(draftRef.current.filter(x=>x.id!==file.id))}>×</button></li>)}
+        </ul>}
+        {uploadError && <p className="bad" role="alert">{uploadError}</p>}
+        <div className="composer-row">
+          <input ref={fileInput} type="file" accept=".docx,.xlsx,.csv,.txt,.png,.jpg,.jpeg,.webp" multiple hidden onChange={attach} />
+          <ThreadPrimitive.If running={false}><button type="button" className="attach-button" disabled={uploading}
+            onClick={()=>fileInput.current.click()}>{uploading ? "Добавляю…" : "Прикрепить"}</button></ThreadPrimitive.If>
+          <ComposerPrimitive.Input placeholder="Сообщение аналитику" rows={1} disabled={uploading} aria-label="Сообщение аналитику" />
+          <ThreadPrimitive.If running><button type="button" onClick={stop}>Стоп</button></ThreadPrimitive.If>
+          <ThreadPrimitive.If running={false}><ComposerPrimitive.Send disabled={uploading}>Отправить</ComposerPrimitive.Send></ThreadPrimitive.If>
+        </div>
       </ComposerPrimitive.Root>
     </ThreadPrimitive.Root>
-  </AssistantRuntimeProvider>;
+  </AssistantRuntimeProvider></ChatContext.Provider>;
 }
 
 function ModelSettings({presets, profile, save, close}) {
@@ -166,6 +297,8 @@ function Login({state, account, setAccount, onOpen}) {
   const [repo,setRepo] = useState("");
   const [connection,setConnection] = useState("");
   const [baseName,setBaseName] = useState("");
+  const [baseUser,setBaseUser] = useState("");
+  const [basePassword,setBasePassword] = useState("");
   const [busy,setBusy] = useState("");
   const [error,setError] = useState("");
   const update = (key, value) => setForm(f=>({...f,[key]:value}));
@@ -173,7 +306,7 @@ function Login({state, account, setAccount, onOpen}) {
     setBusy(kind);setError("");
     try {
       if (kind === "connect") {
-        onOpen(await api("connect",{repo,connection,base_name:baseName}));
+        onOpen(await api("connect",{repo,connection,base_name:baseName,one_c_user:baseUser,one_c_password:basePassword}));
       } else if (kind === "logout") {
         await api("logout"); setAccount(null); setRepo("");
       } else {
@@ -182,7 +315,7 @@ function Login({state, account, setAccount, onOpen}) {
         setRepo(result.projects.includes(repo) ? repo : "");
       }
     } catch(e) {setError(e.message);}
-    finally {update("password",""); update("otp","");setBusy("");}
+    finally {update("password",""); update("otp","");setBasePassword("");setBusy("");}
   }
   return <main className="entry"><section className="panel">
     <div className="mark">1С</div><h1>Рабочее место аналитика</h1>
@@ -204,12 +337,17 @@ function Login({state, account, setAccount, onOpen}) {
         <label>Проект Gitea<select value={repo} onChange={e=>setRepo(e.target.value)} required>
           <option value="">Выберите проект</option>{account?.projects.map(p=><option key={p}>{p}</option>)}</select></label>
         <label>Путь к базе 1С<input placeholder={'File="D:\\Bases\\Demo"; или Srvr="srv";Ref="erp";'}
-          value={connection} onChange={e=>{setConnection(e.target.value);setBaseName("");}} required /></label>
+          value={connection} onChange={e=>{setConnection(e.target.value);setBaseName("");setBasePassword("");}} required /></label>
         {!!state.bases.length && <label>Базы из списка запуска<select value={baseName} onChange={e=>{
           setBaseName(e.target.value);
           setConnection(state.bases.find(b=>b.name===e.target.value)?.connection || "");
+          setBaseUser("");
+          setBasePassword("");
         }}><option value="">Подставить путь из списка</option>{state.bases.map(b=><option key={b.name}>{b.name}</option>)}</select></label>}
-        <button className="primary open" disabled={!repo || !connection}>Открыть чат</button>
+        <div className="two"><label>Логин 1С<input autoComplete="off" value={baseUser} onChange={e=>setBaseUser(e.target.value)} /></label>
+          <label>Пароль 1С<input type="password" autoComplete="off" value={basePassword} onChange={e=>setBasePassword(e.target.value)} /></label></div>
+        <p className="muted credential-hint">При входе через Windows оставьте поля 1С пустыми.</p>
+        <button className="primary open" disabled={!repo || !connection || (basePassword && !baseUser.trim())}>Открыть чат</button>
       </fieldset>
     </form>
     {busy && <p role="status" className="muted">{busy === "connect" ? "Проверяю индекс main и запускаю 1С. Если появится окно 1С, войдите в базу." : "Проверяю вход в Gitea…"}</p>}

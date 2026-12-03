@@ -1,5 +1,6 @@
 import json
 import secrets
+from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from .http import events, http
@@ -11,6 +12,12 @@ PRESETS = {
     "deepseek": {"name": "DeepSeek", "url": "https://api.deepseek.com", "model": "deepseek-flash"},
     "gemini": {"name": "Gemini", "url": "https://generativelanguage.googleapis.com/v1beta/openai", "model": "gemini-2.5-flash"},
 }
+
+
+@dataclass
+class ToolPresentation:
+    message: dict
+    display: dict
 
 
 def completion(profile, messages, tools, cancelled, delta):
@@ -111,11 +118,13 @@ def run(profile, messages, tools, execute, emit, cancelled):
                 result = execute(name, args)
             except (ValueError, OSError, KeyError, TypeError) as error:
                 result, failed = {"error": str(error)[:800]}, True
+            shown = result.display if isinstance(result, ToolPresentation) else None
+            result = result.message if isinstance(result, ToolPresentation) else result
             output = json.dumps(result, ensure_ascii=False)
             if len(output) > 14500:
                 result = {"truncated": True, "excerpt": output[:14000], "hint": "Уточните фильтр или запросите следующую страницу."}
                 output = json.dumps(result, ensure_ascii=False)
-            emit("result", {"id": call_id, "result": result, "error": failed})
+            emit("result", {"id": call_id, "result": shown if shown is not None else result, "error": failed})
             messages.append({"role": "tool", "tool_call_id": call_id, "content": output})
     raise ValueError("Достигнут предел вызовов инструментов. Уточните вопрос, чтобы продолжить.")
 

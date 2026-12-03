@@ -65,6 +65,28 @@ td,th{border:1px solid var(--line);padding:.4rem .65rem;text-align:left}
 .composer{margin:.65rem auto 1.25rem;width:min(calc(100% - 2rem),48rem);display:flex;align-items:flex-end;gap:.5rem;padding:.55rem;border:1px solid #aabeb8;border-radius:15px;background:#fff;box-shadow:0 4px 18px #12352a0b}
 .composer textarea{width:100%;border:0;resize:none;max-height:10rem;padding:.4rem .5rem;line-height:1.45;background:#fff;border-radius:7px}
 .composer button{background:var(--green);color:#fff}
+.composer{display:block}
+.composer-row{display:flex;gap:.5rem;align-items:flex-end}
+.composer .attach-button,.composer .file-chips button{background:#fff;color:var(--green)}
+.composer .file-chips button{border:0;padding:0 .2rem;line-height:1}
+.composer [role="alert"],.credential-hint{font-size:.88rem;margin:.15rem 0 .5rem}
+.file-chips{display:flex;flex-wrap:wrap;gap:.35rem;list-style:none;margin:.45rem 0;padding:0}
+.file-chips li{display:inline-flex;gap:.4rem;align-items:center;max-width:100%;padding:.15rem .45rem;
+  border:1px solid var(--line);border-radius:7px;background:#f1f6f4;font-size:.85rem;overflow-wrap:anywhere}
+.artifact-card{margin:.75rem 0;padding:.8rem;border:1px solid #cbded9;border-radius:12px;background:#f7faf9}
+.artifact-header{display:flex;gap:.65rem;justify-content:space-between;align-items:center;flex-wrap:wrap}
+.artifact-header strong,.artifact-header span{display:block;overflow-wrap:anywhere}
+.artifact-header span{font-size:.85rem}
+.artifact-header button{font-size:.87rem}
+.artifact-image{display:block;width:100%;max-height:70vh;object-fit:contain;margin:.55rem 0;border-radius:8px;background:#fff}
+.artifact-preview{margin-top:.55rem}
+.artifact-preview summary{cursor:pointer;color:var(--green)}
+.artifact-preview figure{margin:.6rem 0}
+.artifact-preview figcaption,.table-preview p{font-size:.85rem}
+.artifact-preview h3{margin:.7rem 0 .25rem;font-size:1rem}
+.table-preview{margin:.5rem 0;font-size:.9rem}
+.table-preview th{background:#e5f1ed;white-space:nowrap}
+.table-preview td.numeric{text-align:right;font-variant-numeric:tabular-nums}
 .shade{position:fixed;inset:0;display:grid;place-items:center;background:#172b29a0;padding:1rem;overflow:auto}
 .page-error{margin:.5rem 1rem}
 @media(max-width:710px){.workspace{grid-template-columns:155px minmax(0,1fr)}aside{padding:.6rem}.brand{font-size:.88rem}.new,.change,aside nav button{font-size:.8rem;padding:.4rem}.composer{width:calc(100% - 1rem)}}
