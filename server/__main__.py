@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 
-from .agent import PRESETS, verify_model
+from .agent import MAX_TOOL_LIMIT, PRESETS, verify_model
 from .attachments import MAX_UPLOAD
 from .catalog import GIT, GATEWAY, ROOT, databases
 from .dialog_export import markdown, pdf
@@ -96,6 +96,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(200, {"git": GIT, "gateway": GATEWAY, "presets": PRESETS,
                                 "bases": choices, "profile": self.server.profiles.public(),
                                 "model_profiles": self.server.profiles.public_profiles(),
+                                "tool_limit": app.tool_limit, "max_tool_limit": MAX_TOOL_LIMIT,
                                 **app.session_status(), "boot": self.server.boot})
                 return
             if path == "/api/stop":
@@ -172,6 +173,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.server.profiles.clear()
                     self.server.checked_profile = None
                     result = {"ok": True}
+                elif path == "/api/chat/settings":
+                    result = app.set_tool_limit(data.get("tool_limit"))
                 elif not app.context:
                     raise ValueError("Выберите проект и базу.")
                 elif path == "/api/chat":

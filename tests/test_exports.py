@@ -96,7 +96,8 @@ class Exports(unittest.TestCase):
         payload = rlm_start_args(inputs, "team-erp-main", "Заявка 316985", allowed)
         self.assertEqual(payload["project"], "team-erp-main")
         self.assertEqual(payload["domains"], ["документ","код"])
-        self.assertEqual(payload["max_execute_calls"], 25)
+        self.assertEqual(payload["max_execute_calls"], 50)
+        self.assertEqual(rlm_start_args({}, "main", "Заявка", allowed, tool_limit=80)["max_execute_calls"], 80)
         self.assertNotIn("domains", rlm_start_args(inputs, "main", "Заявка", {}))
         query = 'ВЫБРАТЬ Контрагент, "&Литерал" КАК Текст // &Комментарий\nГДЕ Имя ПОДОБНО &Маска'
         with self.assertRaisesRegex(ValueError, r"параметров: Маска\.$"):

@@ -6,7 +6,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from server.agent import Paused, run
+from server.agent import MAX_TOOL_LIMIT, TOOL_LIMIT, Paused, run
 from server.dialog_export import markdown, pdf
 from server.workplace import Workplace
 
@@ -57,6 +57,25 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(len(executed), 3)
         self.assertEqual(completed[-1]["content"], "Выполнены все проверки.")
         self.assertEqual([e["kind"] for e in self.app.journal.events(turn)].count("result"), 3)
+
+    def test_default_budget_allows_fifty_sequential_tool_calls(self):
+        answers = [{"role": "assistant", "tool_calls": [self.tool(str(i))]} for i in range(50)]
+        answers.append({"role": "assistant", "content": "Анализ завершён."})
+        with patch("server.agent.completion", side_effect=answers) as model:
+            output = run({}, [{"role": "system", "content": "Инструкция"}], [],
+                         lambda *_: {"ready": True}, lambda *_: None, threading.Event())
+        self.assertEqual(self.app.tool_limit, 50)
+        self.assertEqual(model.call_count, 51)
+        self.assertEqual(len([m for m in output if m["role"] == "tool"]), 50)
+        self.assertEqual(output[-1]["content"], "Анализ завершён.")
+
+    def test_custom_budget_is_restored_and_invalid_values_are_rejected(self):
+        self.assertEqual(self.app.tool_limit, TOOL_LIMIT)
+        self.assertEqual(self.app.set_tool_limit(80), {"tool_limit": 80})
+        for invalid in (True, 0, MAX_TOOL_LIMIT + 1, "82", 4.5):
+            with self.assertRaises(ValueError):
+                self.app.set_tool_limit(invalid)
+        self.assertEqual(Workplace(self.db).tool_limit, 80)
 
     def test_crashed_worker_preserves_checkpoint_and_uncertain_tool(self):
         turn = self.begin()

@@ -258,11 +258,13 @@ function Chat({thread, initial, onDone, onRunning, onReconnect, locked}) {
   </AssistantRuntimeProvider></ChatContext.Provider>;
 }
 
-function ModelSettings({presets, profile, known, save, close}) {
+function ModelSettings({presets, profile, known, save, close, toolLimit, maxToolLimit, onToolLimit}) {
   const [form, setForm] = useState(profile ? {...profile,key:""} : {...presets.custom, preset:"custom", key:""});
   const [tested, setTested] = useState(Boolean(profile));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [limit, setLimit] = useState(String(toolLimit));
+  const [limitFeedback, setLimitFeedback] = useState(null);
   const hasSavedKey = known[form.preset]?.has_key && form.url.trim().replace(/\/$/,"") ===
     known[form.preset].url.replace(/\/$/,"");
   const change = (key, value) => {setTested(false); setError(""); setForm(f => ({...f,[key]:value}));};
@@ -271,6 +273,20 @@ function ModelSettings({presets, profile, known, save, close}) {
     try {await api("model/test", form); setTested(true);}
     catch (e) {setError(e.message);}
     finally {setBusy(false);}
+  };
+  const saveLimit = async event => {
+    event.preventDefault();
+    setBusy(true);
+    setLimitFeedback(null);
+    try {
+      const result = await api("chat/settings", {tool_limit:Number(limit)});
+      onToolLimit(result.tool_limit);
+      setLimitFeedback({text:"Лимит сохранён.",error:false});
+    } catch(e) {
+      setLimitFeedback({text:e.message,error:true});
+    } finally {
+      setBusy(false);
+    }
   };
   return <div className="shade"><section className="panel" role="dialog" aria-modal="true" aria-labelledby="model-title">
     <h2 id="model-title">Настройки модели</h2>
@@ -297,6 +313,16 @@ function ModelSettings({presets, profile, known, save, close}) {
         } catch(e) {setError(e.message);}
         finally {setBusy(false);}
       }}>Применить</button></div>
+    <form className="tool-budget" onSubmit={saveLimit}>
+      <label>Лимит вызовов за ответ
+        <input type="number" min="1" max={maxToolLimit} step="1" value={limit}
+          onChange={e=>{setLimit(e.target.value);setLimitFeedback(null);}} required disabled={busy} />
+      </label>
+      <button disabled={busy || Number(limit)===toolLimit}>Сохранить лимит</button>
+      {limitFeedback && <p role={limitFeedback.error?"alert":"status"} className={limitFeedback.error?"bad":"good"}>
+        {limitFeedback.text}
+      </p>}
+    </form>
   </section></div>;
 }
 
@@ -386,6 +412,7 @@ function App() {
   const [state,setState] = useState(null), [account,setAccount] = useState(null), [context,setContext] = useState(null);
   const [profile,setProfile] = useState(null), [modelOpen,setModelOpen] = useState(false), [running,setRunning] = useState(false);
   const [modelProfiles,setModelProfiles] = useState({});
+  const [toolLimit,setToolLimit] = useState(null);
   const [threads,setThreads] = useState([]), [thread,setThread] = useState(crypto.randomUUID()), [initial,setInitial] = useState([]);
   const [error,setError] = useState("");
   const [phase,setPhase] = useState("done"), [reason,setReason] = useState("");
@@ -428,6 +455,7 @@ function App() {
     api("state").then(next=>{
       setState(next);setProfile(next.profile);setBaseStatus(next.base_status);
       setModelProfiles(next.model_profiles || {});
+      setToolLimit(next.tool_limit);
       setRemembered(next.remembered || Boolean(next.profile));setSignInStatus(next.sign_in_status || "idle");
       setSavedIdentity(next.saved_identity);
       automatic.current=next.sign_in_status==="checking";
@@ -578,6 +606,7 @@ function App() {
         </div>}
       </main></div>}
     {modelOpen && <ModelSettings presets={state.presets} profile={profile} known={modelProfiles}
+      toolLimit={toolLimit} maxToolLimit={state.max_tool_limit} onToolLimit={setToolLimit}
       save={(next,known)=>{setProfile(next);setModelProfiles(known||{});setModelOpen(false);}} close={()=>setModelOpen(false)} />}
   </>;
 }

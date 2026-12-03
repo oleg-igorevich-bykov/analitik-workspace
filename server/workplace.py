@@ -12,7 +12,7 @@ import uuid
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
-from .agent import Paused, TOOL_LIMIT, ToolPresentation, run, schema
+from .agent import MAX_TOOL_LIMIT, Paused, TOOL_LIMIT, ToolPresentation, run, schema
 from .attachments import IMAGE_TYPES, extract
 from .catalog import (GIT, GATEWAY, ROOT, PasswordLogin, authenticated_command, client_command, databases, gitea_login,
                       index_for, parse_connection, repositories)
@@ -29,7 +29,7 @@ RLM_DOMAINS = {"документ", "структура", "код", "связи",
 QUERY_TOKENS = re.compile(r'"(?:[^"]|"")*"|//[^\r\n]*|&([A-Za-zА-ЯЁа-яё_]\w*)')
 
 
-def rlm_start_args(args, project, question, properties):
+def rlm_start_args(args, project, question, properties, tool_limit=TOOL_LIMIT):
     payload = {"project": project, "query": str(args.get("query") or question)[:2000]}
     if "domains" in properties:
         domains = args.get("domains")
@@ -47,8 +47,8 @@ def rlm_start_args(args, project, question, properties):
         payload["domains"] = domains
     if "effort" in properties and args.get("effort") in {"auto", "low", "medium", "high", "max"}:
         payload["effort"] = args["effort"]
-    if "max_execute_calls" in properties and type(args.get("max_execute_calls")) is int:
-        payload["max_execute_calls"] = max(1, min(30, args["max_execute_calls"]))
+    if "max_execute_calls" in properties:
+        payload["max_execute_calls"] = tool_limit
     return payload
 
 
@@ -132,7 +132,20 @@ class Workplace:
                        "title TEXT NOT NULL, name TEXT NOT NULL, format TEXT NOT NULL, data BLOB NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS attachments (id TEXT PRIMARY KEY, scope TEXT NOT NULL, thread TEXT NOT NULL, "
                        "name TEXT NOT NULL, excerpt TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS chat_preferences (name TEXT PRIMARY KEY, value INTEGER NOT NULL)")
+            row = db.execute("SELECT value FROM chat_preferences WHERE name='tool_limit'").fetchone()
+            if row and type(row[0]) is int and 1 <= row[0] <= MAX_TOOL_LIMIT:
+                self.tool_limit = row[0]
         self.journal = Journal(self, recover)
+
+    def set_tool_limit(self, limit):
+        if type(limit) is not int or not 1 <= limit <= MAX_TOOL_LIMIT:
+            raise ValueError(f"Укажите целое число вызовов от 1 до {MAX_TOOL_LIMIT}.")
+        with self.db() as db:
+            db.execute("INSERT INTO chat_preferences VALUES ('tool_limit', ?) "
+                       "ON CONFLICT(name) DO UPDATE SET value=excluded.value", (limit,))
+        self.tool_limit = limit
+        return {"tool_limit": limit}
 
     def session_status(self):
         context = self.context
@@ -642,7 +655,8 @@ class Workplace:
                 elif name == "rlm_start":
                     if session_id:
                         raise ValueError("Сессия индекса уже открыта.")
-                    args = rlm_start_args(args, context["project"], question, schemas[name].get("properties", {}))
+                    args = rlm_start_args(args, context["project"], question, schemas[name].get("properties", {}),
+                                          tool_limit=self.tool_limit)
                 elif name == "execute_query":
                     args = checked_query(args)
                 elif name in {"rlm_execute", "rlm_end"}:
