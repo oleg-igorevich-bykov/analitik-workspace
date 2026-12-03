@@ -135,15 +135,18 @@ def flowchart_image(title, nodes, edges):
     for layer, keys in rows.items():
         for i, key in enumerate(keys):
             positions[key] = (width / 2 + (i - (len(keys) - 1) / 2) * step_x, 144 + layer * step_y)
+    labels = []
     for index, (start, end, label) in enumerate(edges):
         x, y = positions[start]
         tx, ty = positions[end]
         if levels[end] == levels[start] + 1:
             mid = (y + ty) / 2 + (index % 3 - 1) * 8
             points = [(x, y + node_h / 2), (x, mid), (tx, mid), (tx, ty - node_h / 2)]
+            label_position = ((x + tx) / 2, mid - 7, "ms") if abs(x - tx) > 65 else (x - 12, mid, "rs")
         elif start == end:
             lane = x + node_w / 2 + 27
             points = [(x + node_w / 2, y + 14), (lane, y + 14), (lane, y - 14), (x + node_w / 2, y - 14)]
+            label_position = (lane, y - 23, "ms")
         else:
             rightward = index % 2 == 0
             sign = 1 if rightward else -1
@@ -152,6 +155,7 @@ def flowchart_image(title, nodes, edges):
             arrive = ty - node_h / 2 - 15 - (index % 3) * 5
             points = [(x, y + node_h / 2), (x, depart), (lane, depart), (lane, arrive),
                       (tx + sign * 9, arrive), (tx + sign * 9, ty - node_h / 2)]
+            label_position = ((x + lane) / 2, depart - 7, "ms")
         draw.line(points, fill="#587477", width=3, joint="curve")
         px, py = points[-2]
         ax, ay = points[-1]
@@ -159,13 +163,12 @@ def flowchart_image(title, nodes, edges):
         tip = [(ax, ay)] + [(ax - 11 * math.cos(angle + off), ay - 11 * math.sin(angle + off)) for off in (-0.5, 0.5)]
         draw.polygon(tip, fill="#587477")
         if label:
-            lx, ly = points[1]
-            lx = min(width - 100, lx + 13 + (index % 2) * 7)
-            weight = font(15, True)
-            label = shorten(label, 21)
-            box = draw.textbbox((lx, ly - 4), label, font=weight, anchor="ls")
-            draw.rectangle((box[0] - 3, box[1] - 2, box[2] + 3, box[3] + 2), fill="white")
-            draw.text((lx, ly - 4), label, fill=TEAL, font=weight, anchor="ls")
+            labels.append((label_position, shorten(label, 21)))
+    weight = font(15, True)
+    for (lx, ly, anchor), label in labels:
+        box = draw.textbbox((lx, ly), label, font=weight, anchor=anchor)
+        draw.rectangle((box[0] - 3, box[1] - 2, box[2] + 3, box[3] + 2), fill="white")
+        draw.text((lx, ly), label, fill=TEAL, font=weight, anchor=anchor)
     for key, (x, y) in positions.items():
         label, kind = nodes[key]
         bounds = (x - node_w / 2, y - node_h / 2, x + node_w / 2, y + node_h / 2)
