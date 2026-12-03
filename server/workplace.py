@@ -17,7 +17,7 @@ from .attachments import IMAGE_TYPES, extract
 from .catalog import (GIT, GATEWAY, ROOT, PasswordLogin, authenticated_command, client_command, databases, gitea_login,
                       index_for, parse_connection, repositories)
 from .http import json_http
-from .journal import Journal, project as project_events
+from .journal import Journal, previous_rlm_session, project as project_events
 from .exports import NAMES as EXPORT_NAMES, TOOLS as EXPORT_TOOLS, make
 from .mcp import MCP
 from .session import ActiveSession, restore_login, save_login
@@ -51,6 +51,17 @@ def rlm_start_args(args, project, question, properties, tool_limit=TOOL_LIMIT):
     if "max_execute_calls" in properties:
         payload["max_execute_calls"] = tool_limit
     return payload
+
+
+def rlm_execution_rejected(error, session_id):
+    reason = str(error)
+    if re.fullmatch(r"Execution call limit exceeded: \d+ >= \d+", reason):
+        return True
+    return reason in {
+        f"Session '{session_id}' not found or expired",
+        f"Sandbox not found for session '{session_id}'",
+        f"Session '{session_id}' was closed before execution (rlm_end/eviction/shutdown)",
+    }
 
 
 def checked_query(args):
@@ -604,12 +615,17 @@ class Workplace:
         if self.agent_prompt:
             rules += "\n\nДополнительные правила аналитика для этого рабочего места:\n" + self.agent_prompt
         directive = f"Репозиторий {context['repo']}, ветка main, выбранная база {context['base']}."
+        rlm = snapshot.get("rlm")
         if resumed:
             directive += ("\nПродолжи незавершённый ответ. Используй сохранённые результаты. "
-                          "Для новых вызовов RLM открой новую сессию. Ранее записанные переменные Python не перенесены. "
+                          "Приложение подставляет идентификатор сохранённой сессии RLM. "
+                          "Не повторяй успешные вызовы. Если сессия истекла, инструмент сообщит о восстановлении. "
                           "Если результат вызова неизвестен, сначала проверь его состояние.")
+            events = self.journal.events(turn)
+            if "rlm" not in snapshot:
+                rlm = previous_rlm_session(events)
             partial = []
-            for event in reversed(self.journal.events(turn)):
+            for event in reversed(events):
                 if event["kind"] == "model":
                     break
                 if event["kind"] == "text":
@@ -617,7 +633,7 @@ class Workplace:
             if partial:
                 directive += "\nФрагмент ответа уже показан в чате. Продолжи после него: " + "".join(reversed(partial))[-1800:]
         messages = [{"role": "system", "content": rules + "\n" + directive}, *snapshot["messages"]]
-        if snapshot.get("finished"):
+        if snapshot.get("finished") and not (rlm and rlm["session_id"]):
             return messages
         with ExitStack() as stack:
             dispatch = {}
@@ -648,15 +664,63 @@ class Workplace:
             if problems:
                 messages[0]["content"] += "\n" + "\n".join(problems)
 
-            session_id = None
             step = None
 
             def prepare(identifier, _name):
                 nonlocal step
                 step = identifier
 
+            def call(connection, name, args, **details):
+                self.journal.record(turn, "dispatch", {"id": step, "name": name, "args": args, **details})
+                connection.observe = lambda raw: self.journal.record(turn, "mcp_response", {"id": step, "response": raw})
+                try:
+                    return connection.call(name, args)
+                finally:
+                    connection.observe = None
+
+            def start_rlm(args, recovering=False):
+                nonlocal rlm
+                payload = rlm_start_args(args, context["project"], question, schemas["rlm_start"].get("properties", {}))
+                result = call(dispatch["rlm_start"], "rlm_start", payload, **({"recovery": True} if recovering else {}))
+                session_id = result.get("session_id") if isinstance(result, dict) else None
+                if not session_id:
+                    raise ValueError("Индекс не вернул идентификатор сессии.")
+                rlm = {"session_id": session_id, "start_args": payload, "restored": recovering}
+                return result
+
+            def close_rlm(session_id):
+                try:
+                    result = index.call("rlm_end", {"session_id": session_id})
+                except (OSError, ValueError) as error:
+                    result = {"error": str(error)}
+                self.journal.record(turn, "cleanup", {"name": "rlm_end", "result": result})
+
+            def execute_rlm(client, args):
+                if not rlm:
+                    raise ValueError("Откройте сессию выбранного индекса через rlm_start.")
+                session_id = rlm["session_id"]
+                if session_id and not rlm.get("restored"):
+                    try:
+                        return call(client, "rlm_execute", {**args, "session_id": session_id})
+                    except ValueError as error:
+                        if not rlm_execution_rejected(error, session_id):
+                            raise
+                        rlm["session_id"] = None
+                        close_rlm(session_id)
+                if not rlm["session_id"]:
+                    start_rlm(rlm["start_args"], recovering=True)
+                return {"session_id": rlm["session_id"], "code_executed": False,
+                        "message": "Сессия RLM восстановлена, прежние переменные Python недоступны. "
+                                   "Используй уже полученные результаты из диалога. "
+                                   "Переформулируй только незавершённый шаг для новой сессии."}
+
+            def save(kind, data, state):
+                if kind == "model" and rlm:
+                    rlm.pop("restored", None)
+                self.journal.record(turn, kind, data, {**state, "rlm": rlm})
+
             def execute(name, args):
-                nonlocal session_id
+                nonlocal rlm
                 if name in EXPORT_NAMES:
                     self.journal.record(turn, "dispatch", {"id": step, "name": name, "args": args})
                     return self.export(thread, name, args)
@@ -666,54 +730,37 @@ class Workplace:
                 if name == "rlm_projects":
                     args = {"action": "list"}
                 elif name == "rlm_start":
-                    if session_id:
+                    if rlm and rlm["session_id"]:
                         raise ValueError("Сессия индекса уже открыта.")
-                    args = rlm_start_args(args, context["project"], question, schemas[name].get("properties", {}),
-                                          tool_limit=self.tool_limit)
+                    return start_rlm(args)
                 elif name == "execute_query":
                     args = checked_query(args)
-                elif name in {"rlm_execute", "rlm_end"}:
-                    if not session_id:
+                elif name == "rlm_execute":
+                    return execute_rlm(client, {key: value for key, value in args.items() if key != "sid"})
+                elif name == "rlm_end":
+                    if not rlm:
                         raise ValueError("Откройте сессию выбранного индекса через rlm_start.")
-                    args.pop("sid", None)
-                    args["session_id"] = session_id
-                self.journal.record(turn, "dispatch", {"id": step, "name": name, "args": args})
-                def call(connection):
-                    connection.observe = lambda raw: self.journal.record(turn, "mcp_response", {"id": step, "response": raw})
-                    try:
-                        return connection.call(name, args)
-                    finally:
-                        connection.observe = None
+                    result = (call(client, name, {"session_id": rlm["session_id"]})
+                              if rlm["session_id"] else {"success": True})
+                    rlm = None
+                    return result
                 if name in DATA and self.base_settings:
                     try:
                         with self.toolkit_connection() as current:
-                            result = call(current)
+                            return call(current, name, args)
                     except (OSError, ValueError):
                         if self.base_alive() and time.monotonic() - self.kit.last_poll < 30:
                             raise
                         self.recover_base(idle=True)
                         if not self.base_alive():
                             raise
-                        self.journal.record(turn, "dispatch", {"id": step, "name": name, "args": args, "retry": True})
                         with self.toolkit_connection() as current:
-                            result = call(current)
-                else:
-                    result = call(client)
-                if name == "rlm_start":
-                    session_id = result.get("session_id") if isinstance(result, dict) else None
-                    if not session_id:
-                        raise ValueError("Индекс не вернул идентификатор сессии.")
-                elif name == "rlm_end":
-                    session_id = None
-                return result
-            try:
-                return run(profile, messages, tools, execute, track, cancelled, limit=self.tool_limit,
-                           pending=snapshot["pending"], prepare=prepare,
-                           save=lambda kind, data, state: self.journal.record(turn, kind, data, state))
-            finally:
-                if session_id and index is not None:
-                    try:
-                        result = index.call("rlm_end", {"session_id": session_id})
-                    except (OSError, ValueError) as error:
-                        result = {"error": str(error)}
-                    self.journal.record(turn, "cleanup", {"name": "rlm_end", "result": result})
+                            return call(current, name, args, retry=True)
+                return call(client, name, args)
+
+            output = messages if snapshot.get("finished") else run(
+                profile, messages, tools, execute, track, cancelled, limit=self.tool_limit,
+                pending=snapshot["pending"], prepare=prepare, save=save)
+            if index is not None and rlm and rlm["session_id"]:
+                close_rlm(rlm["session_id"])
+            return output

@@ -37,6 +37,28 @@ def project(events):
     return {"role": "assistant", "content": parts}
 
 
+def previous_rlm_session(events):
+    """Rebuild a session reference for turns saved before RLM had its own checkpoint."""
+    starts = {}
+    ends = set()
+    session = None
+    for event in events:
+        kind, data = event["kind"], event["data"]
+        if kind == "dispatch" and data["name"] == "rlm_start":
+            starts[data["id"]] = data["args"]
+        elif kind == "dispatch" and data["name"] == "rlm_end":
+            ends.add(data["id"])
+        elif kind == "result" and not data["error"]:
+            result = data.get("full_result", data["result"])
+            if data["id"] in starts and isinstance(result, dict) and result.get("session_id"):
+                session = {"session_id": result["session_id"], "start_args": starts[data["id"]]}
+            elif data["id"] in ends:
+                session = None
+        elif kind == "cleanup" and data["name"] == "rlm_end" and session:
+            session = {**session, "session_id": None}
+    return session
+
+
 class Journal:
     def __init__(self, workplace, recover=False):
         self.db = workplace.db
