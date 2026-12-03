@@ -136,8 +136,11 @@ function Chat({thread, initial, onDone, onRunning, onReconnect, locked}) {
   const [posted,setPosted] = useState({});
   const [uploading,setUploading] = useState(false);
   const [uploadError,setUploadError] = useState("");
+  const [dragging,setDragging] = useState(false);
   const draftRef = useRef([]);
   const fileInput = useRef(null);
+  const uploadingRef = useRef(false);
+  const dragDepth = useRef(0);
   const updateDraft = list => {draftRef.current=list;setDraft(list);};
   const adapter = useMemo(() => ({
     async *run({messages, abortSignal}) {
@@ -201,14 +204,14 @@ function Chat({thread, initial, onDone, onRunning, onReconnect, locked}) {
     },
   }), [thread, onDone, onRunning, onReconnect]);
   const runtime = useLocalRuntime(adapter, {initialMessages:initial});
-  async function attach(event) {
-    const files = Array.from(event.target.files);
-    event.target.value = "";
-    if (!files.length) return;
+  const canAttach = () => !locked && !uploadingRef.current && !runtime.thread.getState().isRunning;
+  async function attachFiles(files) {
+    if (!files.length || !canAttach()) return;
     if (files.length + draftRef.current.length > 5) {
       setUploadError("Можно прикрепить до 5 файлов за сообщение.");
       return;
     }
+    uploadingRef.current = true;
     setUploading(true);setUploadError("");
     try {
       for (const file of files) {
@@ -226,13 +229,39 @@ function Chat({thread, initial, onDone, onRunning, onReconnect, locked}) {
         runtime.thread.composer.setText("Разбери прикреплённые файлы.");
       }
     } catch(e) {setUploadError(e.message);}
-    finally {setUploading(false);}
+    finally {uploadingRef.current = false;setUploading(false);}
   }
+  const hasFiles = event => event.dataTransfer.types.includes("Files");
+  const dragEnter = event => {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    dragDepth.current += 1;
+    setDragging(canAttach());
+  };
+  const dragOver = event => {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = canAttach() ? "copy" : "none";
+  };
+  const dragLeave = event => {
+    if (!hasFiles(event)) return;
+    dragDepth.current = Math.max(0, dragDepth.current - 1);
+    if (dragDepth.current === 0) setDragging(false);
+  };
+  const drop = event => {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    dragDepth.current = 0;
+    setDragging(false);
+    attachFiles(Array.from(event.dataTransfer.files));
+  };
   const stop = () => {
     api("stop").catch(() => {});
   };
   return <ChatContext.Provider value={{thread,posted}}><AssistantRuntimeProvider runtime={runtime}>
-    <ThreadPrimitive.Root className="thread">
+    <ThreadPrimitive.Root className="thread" onDragEnter={dragEnter} onDragOver={dragOver}
+      onDragLeave={dragLeave} onDrop={drop}>
+      {dragging && !locked && <div className="drop-hint" role="status">Отпустите файлы, чтобы прикрепить их к сообщению</div>}
       <ThreadPrimitive.Viewport className="viewport">
         <ThreadPrimitive.Empty><div className="welcome"><div className="mark">1С</div>
           <h1>Чем помочь с 1С?</h1><p>Спросите о коде, метаданных или записях выбранной базы.</p>
@@ -246,7 +275,12 @@ function Chat({thread, initial, onDone, onRunning, onReconnect, locked}) {
         </ul>}
         {uploadError && <p className="bad" role="alert">{uploadError}</p>}
         <div className="composer-row">
-          <input ref={fileInput} type="file" accept=".docx,.xlsx,.csv,.txt,.png,.jpg,.jpeg,.webp" multiple hidden onChange={attach} />
+          <input ref={fileInput} type="file" accept=".docx,.xlsx,.csv,.txt,.png,.jpg,.jpeg,.webp" multiple hidden
+            onChange={event=>{
+              const files = Array.from(event.target.files);
+              event.target.value = "";
+              attachFiles(files);
+            }} />
           <ThreadPrimitive.If running={false}><button type="button" className="attach-button" disabled={uploading}
             onClick={()=>fileInput.current.click()}>{uploading ? "Добавляю…" : "Прикрепить"}</button></ThreadPrimitive.If>
           <ComposerPrimitive.Input placeholder="Сообщение аналитику" rows={1} disabled={uploading} aria-label="Сообщение аналитику" />
@@ -258,13 +292,14 @@ function Chat({thread, initial, onDone, onRunning, onReconnect, locked}) {
   </AssistantRuntimeProvider></ChatContext.Provider>;
 }
 
-function ModelSettings({presets, profile, known, save, close, toolLimit, maxToolLimit, onToolLimit}) {
+function ModelSettings({presets, profile, known, save, close, chatSettings, maxToolLimit, maxPromptLength, onChatSettings}) {
   const [form, setForm] = useState(profile ? {...profile,key:""} : {...presets.custom, preset:"custom", key:""});
   const [tested, setTested] = useState(Boolean(profile));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [limit, setLimit] = useState(String(toolLimit));
-  const [limitFeedback, setLimitFeedback] = useState(null);
+  const [limit, setLimit] = useState(String(chatSettings.tool_limit));
+  const [prompt, setPrompt] = useState(chatSettings.agent_prompt);
+  const [chatFeedback, setChatFeedback] = useState(null);
   const hasSavedKey = known[form.preset]?.has_key && form.url.trim().replace(/\/$/,"") ===
     known[form.preset].url.replace(/\/$/,"");
   const change = (key, value) => {setTested(false); setError(""); setForm(f => ({...f,[key]:value}));};
@@ -274,16 +309,16 @@ function ModelSettings({presets, profile, known, save, close, toolLimit, maxTool
     catch (e) {setError(e.message);}
     finally {setBusy(false);}
   };
-  const saveLimit = async event => {
+  const saveChat = async event => {
     event.preventDefault();
     setBusy(true);
-    setLimitFeedback(null);
+    setChatFeedback(null);
     try {
-      const result = await api("chat/settings", {tool_limit:Number(limit)});
-      onToolLimit(result.tool_limit);
-      setLimitFeedback({text:"Лимит сохранён.",error:false});
+      const result = await api("chat/settings", {tool_limit:Number(limit), agent_prompt:prompt});
+      onChatSettings(result);
+      setChatFeedback({text:"Настройки чата сохранены.",error:false});
     } catch(e) {
-      setLimitFeedback({text:e.message,error:true});
+      setChatFeedback({text:e.message,error:true});
     } finally {
       setBusy(false);
     }
@@ -313,14 +348,20 @@ function ModelSettings({presets, profile, known, save, close, toolLimit, maxTool
         } catch(e) {setError(e.message);}
         finally {setBusy(false);}
       }}>Применить</button></div>
-    <form className="tool-budget" onSubmit={saveLimit}>
+    <form className="chat-settings" onSubmit={saveChat}>
       <label>Лимит вызовов за ответ
         <input type="number" min="1" max={maxToolLimit} step="1" value={limit}
-          onChange={e=>{setLimit(e.target.value);setLimitFeedback(null);}} required disabled={busy} />
+          onChange={e=>{setLimit(e.target.value);setChatFeedback(null);}} required disabled={busy} />
       </label>
-      <button disabled={busy || Number(limit)===toolLimit}>Сохранить лимит</button>
-      {limitFeedback && <p role={limitFeedback.error?"alert":"status"} className={limitFeedback.error?"bad":"good"}>
-        {limitFeedback.text}
+      <label className="agent-prompt">Дополнительный промпт агента
+        <textarea rows={3} maxLength={maxPromptLength} value={prompt} disabled={busy}
+          onChange={e=>{setPrompt(e.target.value);setChatFeedback(null);}} />
+      </label>
+      <button disabled={busy || (Number(limit)===chatSettings.tool_limit && prompt===chatSettings.agent_prompt)}>
+        Сохранить настройки чата
+      </button>
+      {chatFeedback && <p role={chatFeedback.error?"alert":"status"} className={chatFeedback.error?"bad":"good"}>
+        {chatFeedback.text}
       </p>}
     </form>
   </section></div>;
@@ -412,7 +453,7 @@ function App() {
   const [state,setState] = useState(null), [account,setAccount] = useState(null), [context,setContext] = useState(null);
   const [profile,setProfile] = useState(null), [modelOpen,setModelOpen] = useState(false), [running,setRunning] = useState(false);
   const [modelProfiles,setModelProfiles] = useState({});
-  const [toolLimit,setToolLimit] = useState(null);
+  const [chatSettings,setChatSettings] = useState(null);
   const [threads,setThreads] = useState([]), [thread,setThread] = useState(crypto.randomUUID()), [initial,setInitial] = useState([]);
   const [error,setError] = useState("");
   const [phase,setPhase] = useState("done"), [reason,setReason] = useState("");
@@ -455,7 +496,7 @@ function App() {
     api("state").then(next=>{
       setState(next);setProfile(next.profile);setBaseStatus(next.base_status);
       setModelProfiles(next.model_profiles || {});
-      setToolLimit(next.tool_limit);
+      setChatSettings({tool_limit:next.tool_limit,agent_prompt:next.agent_prompt});
       setRemembered(next.remembered || Boolean(next.profile));setSignInStatus(next.sign_in_status || "idle");
       setSavedIdentity(next.saved_identity);
       automatic.current=next.sign_in_status==="checking";
@@ -606,7 +647,8 @@ function App() {
         </div>}
       </main></div>}
     {modelOpen && <ModelSettings presets={state.presets} profile={profile} known={modelProfiles}
-      toolLimit={toolLimit} maxToolLimit={state.max_tool_limit} onToolLimit={setToolLimit}
+      chatSettings={chatSettings} maxToolLimit={state.max_tool_limit} maxPromptLength={state.max_prompt_length}
+      onChatSettings={setChatSettings}
       save={(next,known)=>{setProfile(next);setModelProfiles(known||{});setModelOpen(false);}} close={()=>setModelOpen(false)} />}
   </>;
 }

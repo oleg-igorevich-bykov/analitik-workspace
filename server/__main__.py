@@ -17,7 +17,7 @@ from .catalog import GIT, GATEWAY, ROOT, databases
 from .dialog_export import markdown, pdf
 from .exports import filename
 from .profiles import Profiles
-from .workplace import Workplace
+from .workplace import MAX_PROMPT_LENGTH, Workplace
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -97,6 +97,7 @@ class Handler(BaseHTTPRequestHandler):
                                 "bases": choices, "profile": self.server.profiles.public(),
                                 "model_profiles": self.server.profiles.public_profiles(),
                                 "tool_limit": app.tool_limit, "max_tool_limit": MAX_TOOL_LIMIT,
+                                "agent_prompt": app.agent_prompt, "max_prompt_length": MAX_PROMPT_LENGTH,
                                 **app.session_status(), "boot": self.server.boot})
                 return
             if path == "/api/stop":
@@ -174,7 +175,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.server.checked_profile = None
                     result = {"ok": True}
                 elif path == "/api/chat/settings":
-                    result = app.set_tool_limit(data.get("tool_limit"))
+                    result = app.set_chat_settings(data.get("tool_limit"), data.get("agent_prompt"))
                 elif not app.context:
                     raise ValueError("Выберите проект и базу.")
                 elif path == "/api/chat":

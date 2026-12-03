@@ -24,8 +24,7 @@ class Paused(Exception):
     pass
 
 
-TOOL_LIMIT = 50
-MAX_TOOL_LIMIT = 200
+TOOL_LIMIT = MAX_TOOL_LIMIT = 200
 
 
 def completion(profile, messages, tools, cancelled, delta):

@@ -43,7 +43,10 @@ header strong,header span{display:block;overflow-wrap:anywhere}
 header span{color:var(--muted);font-size:.88rem}
 header small{margin-left:.3rem;color:var(--muted);font-weight:500}
 header button{font-size:.88rem;overflow-wrap:anywhere}
-.thread{display:flex;flex-direction:column;min-height:0;flex:1}
+.thread{display:flex;flex-direction:column;min-height:0;flex:1;position:relative}
+.drop-hint{position:absolute;inset:.5rem;z-index:1;display:grid;place-items:center;padding:1rem;
+  pointer-events:none;text-align:center;font-weight:650;color:var(--green);border:2px dashed var(--green);
+  border-radius:12px;background:#eef7f3f2}
 .viewport{flex:1;overflow:auto;padding:clamp(.9rem,3vw,2rem) max(1rem,calc((100% - 48rem)/2))}
 .welcome{display:grid;justify-items:center;text-align:center;align-content:center;min-height:50%;padding:1rem}
 .welcome .mark{width:3.15rem;height:3.15rem;margin-bottom:.8rem}
@@ -96,11 +99,15 @@ td,th{border:1px solid var(--line);padding:.4rem .65rem;text-align:left}
 .remember-check{display:flex;align-items:flex-start;gap:.55rem;font-weight:400}
 .remember-check input{width:auto;margin:.32rem 0 0}
 .login-actions{display:flex;flex-wrap:wrap;gap:.55rem;margin-top:.5rem}
-.tool-budget{border-top:1px solid var(--line);padding-top:.7rem;display:grid;grid-template-columns:1fr auto;
-  gap:.4rem .6rem;align-items:end}
-.tool-budget label{margin:0}
-.tool-budget p{grid-column:1/-1;margin:0;font-size:.88rem}
+.chat-settings{border-top:1px solid var(--line);padding-top:.7rem;display:grid;gap:.65rem}
+.chat-settings label,.chat-settings p{margin:0}
+.chat-settings input{max-width:8rem}
+.chat-settings textarea{width:100%;border:1px solid #bbcaca;border-radius:8px;padding:.53rem .68rem;
+  resize:vertical;max-height:13rem;font-weight:400}
+.chat-settings button{justify-self:start}
+.chat-settings p{font-size:.88rem}
 .shade{position:fixed;inset:0;display:grid;place-items:center;background:#172b29a0;padding:1rem;overflow:auto}
+.shade .panel{max-height:calc(100dvh - 2rem);overflow:auto}
 .page-error{margin:.5rem 1rem}
 @media(max-width:710px){.workspace{grid-template-columns:155px minmax(0,1fr)}aside{padding:.6rem}.brand{font-size:.88rem}.new,.change,aside nav button{font-size:.8rem;padding:.4rem}.composer{width:calc(100% - 1rem)}}
 @media(max-width:450px){.workspace{grid-template-columns:105px minmax(0,1fr)}.brand .mark{display:none}header{padding:.5rem;align-items:flex-start;flex-direction:column}.viewport{padding:.6rem}.two{grid-template-columns:1fr;gap:0}}

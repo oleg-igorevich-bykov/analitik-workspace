@@ -27,6 +27,7 @@ INDEX = {"rlm_projects", "rlm_start", "rlm_help", "rlm_execute", "rlm_end"}
 DATA = {"get_metadata", "execute_query"}
 RLM_DOMAINS = {"документ", "структура", "код", "связи", "расширения", "поиск", "весь каталог"}
 QUERY_TOKENS = re.compile(r'"(?:[^"]|"")*"|//[^\r\n]*|&([A-Za-zА-ЯЁа-яё_]\w*)')
+MAX_PROMPT_LENGTH = 12000
 
 
 def rlm_start_args(args, project, question, properties, tool_limit=TOOL_LIMIT):
@@ -115,6 +116,7 @@ class Workplace:
         self.run_lock = threading.Lock()
         self.stopping = threading.Event()
         self.tool_limit = tool_limit
+        self.agent_prompt = ""
         self.sessions = ActiveSession(session_file)
         self.credentials = ActiveSession(credentials_file)
         self.base_credentials = {}
@@ -136,16 +138,25 @@ class Workplace:
             row = db.execute("SELECT value FROM chat_preferences WHERE name='tool_limit'").fetchone()
             if row and type(row[0]) is int and 1 <= row[0] <= MAX_TOOL_LIMIT:
                 self.tool_limit = row[0]
+            prompt_row = db.execute("SELECT value FROM chat_preferences WHERE name='agent_prompt'").fetchone()
+            if prompt_row:
+                with suppress(ValueError, TypeError):
+                    prompt = json.loads(prompt_row[0])
+                    if isinstance(prompt, str) and len(prompt) <= MAX_PROMPT_LENGTH:
+                        self.agent_prompt = prompt
         self.journal = Journal(self, recover)
 
-    def set_tool_limit(self, limit):
+    def set_chat_settings(self, limit, prompt=None):
         if type(limit) is not int or not 1 <= limit <= MAX_TOOL_LIMIT:
             raise ValueError(f"Укажите целое число вызовов от 1 до {MAX_TOOL_LIMIT}.")
+        if prompt is not None and (not isinstance(prompt, str) or len(prompt) > MAX_PROMPT_LENGTH or "\x00" in prompt):
+            raise ValueError(f"Введите текст промпта длиной до {MAX_PROMPT_LENGTH} символов.")
+        effective_prompt = prompt.strip() if prompt is not None else self.agent_prompt
         with self.db() as db:
-            db.execute("INSERT INTO chat_preferences VALUES ('tool_limit', ?) "
-                       "ON CONFLICT(name) DO UPDATE SET value=excluded.value", (limit,))
-        self.tool_limit = limit
-        return {"tool_limit": limit}
+            db.executemany("INSERT INTO chat_preferences VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+                           [("tool_limit", limit), ("agent_prompt", json.dumps(effective_prompt, ensure_ascii=False))])
+        self.tool_limit, self.agent_prompt = limit, effective_prompt
+        return {"tool_limit": limit, "agent_prompt": effective_prompt}
 
     def session_status(self):
         context = self.context
@@ -590,6 +601,8 @@ class Workplace:
 
     def run_turn(self, turn, thread, question, profile, context, snapshot, track, cancelled, resumed):
         rules = (ROOT / "server" / "research.md").read_text(encoding="utf-8")
+        if self.agent_prompt:
+            rules += "\n\nДополнительные правила аналитика для этого рабочего места:\n" + self.agent_prompt
         directive = f"Репозиторий {context['repo']}, ветка main, выбранная база {context['base']}."
         if resumed:
             directive += ("\nПродолжи незавершённый ответ. Используй сохранённые результаты. "

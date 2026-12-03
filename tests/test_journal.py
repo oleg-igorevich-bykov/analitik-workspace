@@ -58,24 +58,32 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(completed[-1]["content"], "Выполнены все проверки.")
         self.assertEqual([e["kind"] for e in self.app.journal.events(turn)].count("result"), 3)
 
-    def test_default_budget_allows_fifty_sequential_tool_calls(self):
-        answers = [{"role": "assistant", "tool_calls": [self.tool(str(i))]} for i in range(50)]
+    def test_default_budget_allows_two_hundred_sequential_tool_calls(self):
+        answers = [{"role": "assistant", "tool_calls": [self.tool(str(i))]} for i in range(200)]
         answers.append({"role": "assistant", "content": "Анализ завершён."})
         with patch("server.agent.completion", side_effect=answers) as model:
             output = run({}, [{"role": "system", "content": "Инструкция"}], [],
                          lambda *_: {"ready": True}, lambda *_: None, threading.Event())
-        self.assertEqual(self.app.tool_limit, 50)
-        self.assertEqual(model.call_count, 51)
-        self.assertEqual(len([m for m in output if m["role"] == "tool"]), 50)
+        self.assertEqual(self.app.tool_limit, 200)
+        self.assertEqual(model.call_count, 201)
+        self.assertEqual(len([m for m in output if m["role"] == "tool"]), 200)
         self.assertEqual(output[-1]["content"], "Анализ завершён.")
 
-    def test_custom_budget_is_restored_and_invalid_values_are_rejected(self):
+    def test_chat_settings_are_restored_and_invalid_values_are_rejected(self):
         self.assertEqual(self.app.tool_limit, TOOL_LIMIT)
-        self.assertEqual(self.app.set_tool_limit(80), {"tool_limit": 80})
+        prompt = "Проверяй номер документа.\nУказывай источник."
+        self.assertEqual(self.app.set_chat_settings(80, prompt), {"tool_limit": 80, "agent_prompt": prompt})
         for invalid in (True, 0, MAX_TOOL_LIMIT + 1, "82", 4.5):
             with self.assertRaises(ValueError):
-                self.app.set_tool_limit(invalid)
-        self.assertEqual(Workplace(self.db).tool_limit, 80)
+                self.app.set_chat_settings(invalid, "")
+        for invalid in ([], "a" * 12001, "a\x00b"):
+            with self.assertRaises(ValueError):
+                self.app.set_chat_settings(80, invalid)
+        restored = Workplace(self.db)
+        self.assertEqual((restored.tool_limit, restored.agent_prompt), (80, prompt))
+        self.assertEqual(restored.set_chat_settings(81)["agent_prompt"], prompt)
+        restored.set_chat_settings(81, "")
+        self.assertEqual(Workplace(self.db).agent_prompt, "")
 
     def test_crashed_worker_preserves_checkpoint_and_uncertain_tool(self):
         turn = self.begin()
