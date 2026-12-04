@@ -104,7 +104,7 @@ internal static class DesktopUpdate
                 var manifest = json.Deserialize<Manifest>(System.Text.Encoding.UTF8.GetString(manifestBytes));
                 if (manifest.version != next.ToString()) return false;
                 Directory.CreateDirectory(Versions);
-                staging = Path.Combine(Versions, "download-" + Guid.NewGuid().ToString("N"));
+                staging = Path.Combine(Versions, Path.GetRandomFileName());
                 Directory.CreateDirectory(staging);
                 string zip = Path.Combine(staging, Archive);
                 using (var response = await http.GetAsync(AssetUrl(release, Archive), HttpCompletionOption.ResponseHeadersRead))
@@ -119,9 +119,8 @@ internal static class DesktopUpdate
                     string digest = BitConverter.ToString(sha.ComputeHash(file)).Replace("-", "");
                     if (!string.Equals(digest, manifest.sha256, StringComparison.OrdinalIgnoreCase)) return false;
                 }
-                string unpacked = Path.Combine(staging, "unpacked");
-                ZipFile.ExtractToDirectory(zip, unpacked);
-                string payload = Path.Combine(unpacked, "AnalitikWorkspace");
+                ZipFile.ExtractToDirectory(zip, staging);
+                string payload = Path.Combine(staging, "AnalitikWorkspace");
                 if (ReadVersion(payload) != next || !File.Exists(Path.Combine(payload, Exe)) ||
                     File.ReadAllText(Path.Combine(payload, "release-public-key.xml")) != File.ReadAllText(publicKey)) return false;
                 Directory.Move(payload, target);

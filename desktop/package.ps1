@@ -18,7 +18,8 @@ $compiler = Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $core = Join-Path $sdk 'lib\net462\Microsoft.Web.WebView2.Core.dll'
 $forms = Join-Path $sdk 'lib\net462\Microsoft.Web.WebView2.WinForms.dll'
 $sources = Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.cs' | Select-Object -ExpandProperty FullName
-& $compiler /nologo /target:winexe /platform:x64 /codepage:65001 "/out:$app\AnalitikWorkspace.exe" /reference:System.Net.Http.dll /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll "/reference:$core" "/reference:$forms" @sources
+$desktopManifest = Join-Path $PSScriptRoot 'AnalitikWorkspace.manifest'
+& $compiler /nologo /target:winexe /platform:x64 /codepage:65001 "/out:$app\AnalitikWorkspace.exe" "/win32manifest:$desktopManifest" /reference:System.Net.Http.dll /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll "/reference:$core" "/reference:$forms" @sources
 if ($LASTEXITCODE -ne 0) { throw 'Desktop compilation failed.' }
 Copy-Item -LiteralPath $core,$forms,(Join-Path $sdk 'runtimes\win-x64\native\WebView2Loader.dll'),(Join-Path $sdk 'LICENSE.txt') -Destination $app
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'AnalitikWorkspace.exe.config') -Destination $app
