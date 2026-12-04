@@ -58,15 +58,15 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(completed[-1]["content"], "Выполнены все проверки.")
         self.assertEqual([e["kind"] for e in self.app.journal.events(turn)].count("result"), 3)
 
-    def test_default_budget_allows_two_hundred_sequential_tool_calls(self):
-        answers = [{"role": "assistant", "tool_calls": [self.tool(str(i))]} for i in range(200)]
+    def test_default_budget_allows_six_hundred_sequential_tool_calls(self):
+        answers = [{"role": "assistant", "tool_calls": [self.tool(str(i))]} for i in range(600)]
         answers.append({"role": "assistant", "content": "Анализ завершён."})
         with patch("server.agent.completion", side_effect=answers) as model:
             output = run({}, [{"role": "system", "content": "Инструкция"}], [],
                          lambda *_: {"ready": True}, lambda *_: None, threading.Event())
-        self.assertEqual(self.app.tool_limit, 200)
-        self.assertEqual(model.call_count, 201)
-        self.assertEqual(len([m for m in output if m["role"] == "tool"]), 200)
+        self.assertEqual(self.app.tool_limit, 600)
+        self.assertEqual(model.call_count, 601)
+        self.assertEqual(len([m for m in output if m["role"] == "tool"]), 600)
         self.assertEqual(output[-1]["content"], "Анализ завершён.")
 
     def test_chat_settings_are_restored_and_invalid_values_are_rejected(self):

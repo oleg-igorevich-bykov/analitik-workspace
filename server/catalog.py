@@ -255,11 +255,11 @@ def client_command(db, url, channel):
 
 
 def authenticated_command(command, username, password, directory):
-    """Prepare a one-line 1cv8 response file in the Windows user's data directory."""
+    """Select Windows authentication or supply 1C credentials through a response file."""
     if not username:
         if password:
             raise ValueError("Введите логин 1С для указанного пароля.")
-        return command, None
+        return [*command, "/WA+"], None
     def quoted(value):
         if any(ch in value for ch in "\x00\r\n"):
             raise ValueError("Недопустимый символ в параметрах запуска 1С.")

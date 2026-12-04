@@ -19,6 +19,7 @@ from .catalog import (GIT, GATEWAY, ROOT, PasswordLogin, authenticated_command, 
 from .http import json_http
 from .journal import Journal, previous_rlm_session, project as project_events
 from .exports import NAMES as EXPORT_NAMES, TOOLS as EXPORT_TOOLS, make
+from .launcher import launch_client
 from .mcp import MCP
 from .session import ActiveSession, restore_login, save_login
 from .toolkit import Toolkit
@@ -28,6 +29,9 @@ DATA = {"get_metadata", "execute_query"}
 RLM_DOMAINS = {"документ", "структура", "код", "связи", "расширения", "поиск", "весь каталог"}
 QUERY_TOKENS = re.compile(r'"(?:[^"]|"")*"|//[^\r\n]*|&([A-Za-zА-ЯЁа-яё_]\w*)')
 MAX_PROMPT_LENGTH = 12000
+BASE_START_SLOW_AFTER = 300
+BASE_HANDOFF_GRACE = 30
+TOOLKIT_POLL_MAX_AGE = 30
 
 
 def rlm_start_args(args, project, question, properties, tool_limit=TOOL_LIMIT):
@@ -84,9 +88,10 @@ def https_address(text):
 
 
 def client_windows(process, action):
-    if process is None or process.poll() is not None:
+    if process is None or os.name != "nt":
         return
-    if os.name != "nt":
+    pids = set(process.pids())
+    if not pids:
         return
     import ctypes
     from ctypes import wintypes
@@ -96,7 +101,7 @@ def client_windows(process, action):
     def visit(hwnd, unused):
         pid = wintypes.DWORD()
         windows.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        if pid.value == process.pid:
+        if pid.value in pids:
             if action == "close":
                 windows.PostMessageW(hwnd, 0x0010, 0, 0)
             elif action == "hide" and windows.IsWindowVisible(hwnd):
@@ -108,13 +113,21 @@ def client_windows(process, action):
 
 
 def close_client(process):
-    if process is None or process.poll() is not None:
+    if process is None:
         return
-    client_windows(process, "close")
-    try:
-        process.wait(1)
-    except subprocess.TimeoutExpired:
-        process.terminate()
+    if os.name == "nt":
+        try:
+            client_windows(process, "close")
+            until = time.monotonic() + 1
+            while process.poll() is None and time.monotonic() < until:
+                time.sleep(0.05)
+        finally:
+            process.close()
+    elif process.poll() is None:
+        try:
+            process.wait(1)
+        except subprocess.TimeoutExpired:
+            process.terminate()
 
 
 class Workplace:
@@ -136,6 +149,7 @@ class Workplace:
         self.base_lock = threading.RLock()
         self.base_settings = None
         self.base_status = "idle"
+        self.base_start_slow = False
         self.base_attempted = False
         self.reveal_client = False
         with self.db() as db:
@@ -172,7 +186,8 @@ class Workplace:
     def session_status(self):
         context = self.context
         public = {"repo": context["repo"], "base": context["base"], "branch": "main"} if context else None
-        return {"context": public, "base_status": self.base_status, "sign_in_status": self.sign_in_status,
+        return {"context": public, "base_status": self.base_status, "base_start_slow": self.base_start_slow,
+                "sign_in_status": self.sign_in_status,
                 "remembered": bool(self.credentials.file and self.credentials.file.is_file()),
                 "saved_identity": self.saved_identity,
                 "account": self.public_account() if self.login else None}
@@ -380,10 +395,11 @@ class Workplace:
 
     def start_base(self, status):
         self.base_status = status
-        self.stop_base()
-        self.kit = Toolkit()
+        self.base_start_slow = False
         argument_file = None
         try:
+            self.stop_base()
+            self.kit = Toolkit()
             settings = self.base_settings
             command = client_command(settings["connection"], self.kit.url, self.kit.channel)
             private_dir = self.sessions.file.parent if self.sessions.file else self.state_file.parent
@@ -393,15 +409,36 @@ class Workplace:
                 startup = subprocess.STARTUPINFO()
                 startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
                 startup.wShowWindow = subprocess.SW_HIDE
-            self.process = subprocess.Popen(arguments, startupinfo=startup)
-            until = time.monotonic() + 125
-            while not self.kit.connected.wait(0.5):
-                if self.stopping.is_set() or self.process.poll() is not None or time.monotonic() > until:
-                    raise ValueError("Toolkit не подключился. Проверьте вход в 1С и открытие внешней обработки.")
-                if not self.reveal_client:
-                    client_windows(self.process, "hide")
-            with MCP(self.kit.url + "/mcp", self.kit.bearer) as toolkit:
-                toolkit.call("get_metadata", {"meta_type": "Документ", "limit": 1})
+            self.process = launch_client(arguments, startupinfo=startup)
+            slow_at = time.monotonic() + BASE_START_SLOW_AFTER
+            exited_at = None
+
+            def wait_for_base(event):
+                nonlocal exited_at
+                while True:
+                    received = event.wait(0.5)
+                    if self.stopping.is_set():
+                        raise ValueError("Запуск 1С прерван завершением работы приложения.")
+                    if received:
+                        return
+                    now = time.monotonic()
+                    code = self.process.poll()
+                    if code is None or self.toolkit_polling(now):
+                        exited_at = None
+                    elif exited_at is None:
+                        exited_at = now
+                    elif now - exited_at >= BASE_HANDOFF_GRACE:
+                        raise ValueError(f"1С завершила работу до подключения к базе (код {code}).")
+                    if now >= slow_at:
+                        self.base_start_slow = True
+                    if not self.reveal_client:
+                        client_windows(self.process, "hide")
+
+            wait_for_base(self.kit.connected)
+            answer = self.kit.execute("get_metadata", {"meta_type": "Документ", "limit": 1},
+                                      wait_for_reply=wait_for_base)
+            if not answer.get("success"):
+                raise ValueError(answer.get("error") or "Toolkit не смог прочитать метаданные базы.")
             self.base_attempted = False
             self.reveal_client = False
             client_windows(self.process, "hide")
@@ -411,16 +448,22 @@ class Workplace:
             self.base_status = "attention"
             raise
         finally:
+            self.base_start_slow = False
             if argument_file:
                 argument_file.unlink(missing_ok=True)
+
+    def toolkit_polling(self, now):
+        return bool(self.kit and self.kit.connected.is_set() and now - self.kit.last_poll < TOOLKIT_POLL_MAX_AGE)
+
     def base_alive(self):
-        return bool(self.process and self.process.poll() is None and self.kit and self.kit.connected.is_set())
+        return bool(self.kit and self.kit.connected.is_set() and (
+            self.toolkit_polling(time.monotonic()) or self.process and self.process.poll() is None))
 
     def recover_base(self, idle=False):
         with self.base_lock:
             if not self.base_settings:
                 return
-            if self.base_alive() and (not idle or time.monotonic() - self.kit.last_poll < 30):
+            if self.base_alive() and (not idle or self.toolkit_polling(time.monotonic())):
                 return
             if self.base_attempted or self.base_status == "attention":
                 raise ValueError("Нужно проверить сеанс 1С. Нажмите «Открыть 1С».")
@@ -455,13 +498,14 @@ class Workplace:
 
     def show_base(self):
         self.reveal_client = True
-        if self.process and self.process.poll() is None:
-            client_windows(self.process, "show")
-        else:
+        process = self.process
+        if process and process.poll() is None:
+            client_windows(process, "show")
+        elif self.base_status not in {"connecting", "recovering"} and not self.base_alive():
             def launch():
                 try:
                     with self.base_lock:
-                        if self.base_settings:
+                        if self.base_settings and self.process is process:
                             self.start_base("connecting")
                 except (OSError, ValueError):
                     pass
@@ -749,7 +793,7 @@ class Workplace:
                         with self.toolkit_connection() as current:
                             return call(current, name, args)
                     except (OSError, ValueError):
-                        if self.base_alive() and time.monotonic() - self.kit.last_poll < 30:
+                        if self.toolkit_polling(time.monotonic()):
                             raise
                         self.recover_base(idle=True)
                         if not self.base_alive():

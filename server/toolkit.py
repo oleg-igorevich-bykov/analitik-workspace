@@ -56,7 +56,7 @@ class Toolkit:
         self.server.shutdown()
         self.server.server_close()
 
-    def execute(self, tool, args):
+    def execute(self, tool, args, *, wait_for_reply=None):
         if tool not in TOOL_FIELDS or not isinstance(args, dict) or set(args) - TOOL_FIELDS[tool].keys():
             raise ValueError("Неизвестный инструмент или параметр.")
         args = dict(args)
@@ -72,7 +72,9 @@ class Toolkit:
             self.pending[cid] = entry
         try:
             self.commands.put_nowait(cid)
-            if not entry["done"].wait(45):
+            if wait_for_reply is not None:
+                wait_for_reply(entry["done"])
+            elif not entry["done"].wait(45):
                 raise ValueError("База не ответила за 45 секунд. Проверьте открытый сеанс 1С.")
             return entry["reply"]
         except queue.Full:

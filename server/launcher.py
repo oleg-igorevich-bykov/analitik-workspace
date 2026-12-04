@@ -5,6 +5,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import webbrowser
 from pathlib import Path
@@ -32,6 +33,7 @@ class WindowsJob:
         kernel.CreateJobObjectW.restype = w.HANDLE
         kernel.SetInformationJobObject.argtypes = [w.HANDLE, c.c_int, c.c_void_p, w.DWORD]
         kernel.AssignProcessToJobObject.argtypes = [w.HANDLE, w.HANDLE]
+        kernel.QueryInformationJobObject.argtypes = [w.HANDLE, c.c_int, c.c_void_p, w.DWORD, c.c_void_p]
         kernel.CloseHandle.argtypes = [w.HANDLE]
         self.kernel = kernel
         self.handle = kernel.CreateJobObjectW(None, None)
@@ -45,14 +47,97 @@ class WindowsJob:
             raise error
 
     def assign(self, process):
-        if self.handle and not self.kernel.AssignProcessToJobObject(self.handle, int(process._handle)):
+        if self.handle:
+            self.assign_handle(int(process._handle))
+
+    def assign_handle(self, process_handle):
+        if not self.kernel.AssignProcessToJobObject(self.handle, process_handle):
             import ctypes
             raise ctypes.WinError(ctypes.get_last_error())
+
+    def pids(self):
+        import ctypes as c
+        from ctypes import wintypes as w
+        capacity = 16
+        while True:
+            class ProcessList(c.Structure):
+                _fields_ = [("assigned", w.DWORD), ("count", w.DWORD), ("pids", c.c_size_t * capacity)]
+            processes = ProcessList()
+            if self.kernel.QueryInformationJobObject(self.handle, 3, c.byref(processes), c.sizeof(processes), None):
+                return tuple(processes.pids[:processes.count])
+            error = c.get_last_error()
+            if error != 234:  # ERROR_MORE_DATA
+                raise c.WinError(error)
+            capacity = max(capacity * 2, processes.assigned)
 
     def close(self):
         if self.handle:
             self.kernel.CloseHandle(self.handle)
             self.handle = None
+
+
+class WindowsClient:
+    def __init__(self, job, handle):
+        self.job = job
+        self.handle = handle
+        self.lock = threading.Lock()
+
+    def pids(self):
+        with self.lock:
+            return self.job.pids() if self.handle is not None else ()
+
+    def poll(self):
+        import _winapi
+        with self.lock:
+            if self.handle is None:
+                return 0
+            if self.job.pids() or _winapi.WaitForSingleObject(self.handle, 0) == _winapi.WAIT_TIMEOUT:
+                return None
+            return _winapi.GetExitCodeProcess(self.handle)
+
+    def close(self):
+        import _winapi
+        with self.lock:
+            self.job.close()
+            if self.handle is not None:
+                _winapi.CloseHandle(self.handle)
+                self.handle = None
+
+
+def launch_client(arguments, startupinfo=None):
+    if os.name != "nt":
+        return subprocess.Popen(arguments, startupinfo=startupinfo)
+    import _winapi
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    resume = c.WinDLL("kernel32", use_last_error=True).ResumeThread
+    resume.argtypes = [w.HANDLE]
+    resume.restype = w.DWORD
+    command = arguments if isinstance(arguments, str) else subprocess.list2cmdline(arguments)
+    job = WindowsJob()
+    try:
+        # Assign the client before it can start a replacement process.
+        create_suspended = 0x00000004
+        handle, thread, _, _ = _winapi.CreateProcess(None, command, None, None, False, create_suspended,
+                                                    None, None, startupinfo or subprocess.STARTUPINFO())
+        try:
+            job.assign_handle(handle)
+            if resume(thread) == 0xFFFFFFFF:
+                raise c.WinError(c.get_last_error())
+        except OSError:
+            try:
+                with suppress(OSError):
+                    _winapi.TerminateProcess(handle, 1)
+            finally:
+                _winapi.CloseHandle(handle)
+            raise
+        finally:
+            _winapi.CloseHandle(thread)
+    except OSError:
+        job.close()
+        raise
+    return WindowsClient(job, handle)
 
 
 @contextmanager

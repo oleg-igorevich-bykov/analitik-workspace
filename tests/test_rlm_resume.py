@@ -133,7 +133,7 @@ class RLMResumeTests(unittest.TestCase):
         self.resume(app, finish)
         starts = [args for name, _, args in self.index.calls if name == "rlm_start"]
         self.assertEqual(starts, [{"query": "Найди проведение", "project": "org-erp-main",
-                                  "domains": ["код"], "max_execute_calls": 200}] * 2)
+                                  "domains": ["код"], "max_execute_calls": 600}] * 2)
         self.assertEqual([(sid, code) for name, sid, code in self.index.calls if name == "rlm_execute"],
                          [("session-1", "answer = search_methods('Проведение'); print(answer)"),
                           ("session-1", "print(answer)"), ("session-2", "print('Module.bsl:31')")])
