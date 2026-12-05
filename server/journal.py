@@ -145,10 +145,13 @@ class Journal:
             if snapshot is not None:
                 db.execute("UPDATE turns SET snapshot=? WHERE id=?", (dump(snapshot), turn))
 
-    def status(self, turn, phase, reason=None):
+    def status(self, turn, phase, reason=None, *, execution=None):
         with self.db() as db:
             db.execute("UPDATE turns SET phase=?, reason=? WHERE id=?", (phase, reason, turn))
-            self._event(db, turn, "status", {"phase": phase, "reason": reason})
+            data = {"phase": phase, "reason": reason}
+            if execution is not None:
+                data["execution"] = execution
+            self._event(db, turn, "status", data)
 
     def finish(self, scope, thread, turn, display, transcript):
         with self.db() as db:

@@ -39,9 +39,12 @@ EXCEL_CHART = specification({"title": TEXT, "kind": CHART, "category_column": NU
                             ["title", "kind", "category_column", "series_columns"])
 WORD_BLOCK = specification({"kind": {"type": "string", "enum": ["heading", "paragraph", "table", "image"]},
                             "text": TEXT, "table": TABLE, "artifact_id": TEXT}, ["kind"])
-NODE = specification({"id": TEXT, "label": TEXT, "kind": {"type": "string", "enum": ["start", "process", "decision", "end"]}},
+NODE_LABEL_LIMIT = 62
+EDGE_LABEL_LIMIT = 40
+NODE = specification({"id": TEXT, "label": {**TEXT, "maxLength": NODE_LABEL_LIMIT},
+                      "kind": {"type": "string", "enum": ["start", "process", "decision", "end"]}},
                      ["id", "label", "kind"])
-EDGE = specification({"source": TEXT, "target": TEXT, "label": TEXT}, ["source", "target"])
+EDGE = specification({"source": TEXT, "target": TEXT, "label": {**TEXT, "maxLength": EDGE_LABEL_LIMIT}}, ["source", "target"])
 
 TOOLS = [
     schema("create_table", "Показать таблицу в чате. Для файла Word или Excel используй create_word или create_excel.",
@@ -50,6 +53,7 @@ TOOLS = [
            "Возвращает artifact_id, который можно сразу вставить в Word через create_word, блок image.",
            specification({"title": TEXT, "kind": CHART, **TABLE_PROPS}, ["title", "kind", "headers", "rows"])),
     schema("create_flowchart", "Построить блок-схему из узлов и направленных переходов. У переходов из условия укажи подписи. "
+           f"Подпись блока — до {NODE_LABEL_LIMIT} символов, подпись перехода — до {EDGE_LABEL_LIMIT}. "
            "Возвращает artifact_id, который можно сразу вставить в Word через create_word, блок image.",
            specification({"title": TEXT, "nodes": array(NODE), "edges": array(EDGE)}, ["title", "nodes", "edges"])),
     schema("create_word", "Собрать и открыть готовый Word (.docx). Блоки идут по порядку: heading/paragraph с text, table с table, "
@@ -294,17 +298,25 @@ def make(name, args, lookup):
     elif name == "create_flowchart":
         if not 1 <= len(args["nodes"]) <= 24 or len(args["edges"]) > 36:
             raise ValueError("Схема поддерживает до 24 блоков и 36 переходов.")
+        errors = []
+        for field, limit in (("nodes", NODE_LABEL_LIMIT), ("edges", EDGE_LABEL_LIMIT)):
+            for index, item in enumerate(args[field]):
+                label = item.get("label")
+                if isinstance(label, str) and len(label) > limit:
+                    errors.append(f"{field}[{index}].label — {len(label)} символов при пределе до {limit}.")
+        if errors:
+            raise ValueError("\n".join(errors))
         nodes = {}
         for node in args["nodes"]:
             key, kind = text(node["id"], 40), node["kind"]
             if key in nodes or kind not in {"start", "process", "decision", "end"}:
                 raise ValueError("Проверьте уникальность и типы блоков схемы.")
-            nodes[key] = (text(node["label"], 62), kind)
+            nodes[key] = (text(node["label"], NODE_LABEL_LIMIT), kind)
         edges = []
         for edge in args["edges"]:
             if edge["source"] not in nodes or edge["target"] not in nodes:
                 raise ValueError("Переход ссылается на неизвестный блок.")
-            label = text(edge["label"], 40) if edge.get("label") else ""
+            label = text(edge["label"], EDGE_LABEL_LIMIT) if edge.get("label") else ""
             edges.append((edge["source"], edge["target"], label))
         data = flowchart_image(title, nodes, edges)
         preview, extension = None, "png"

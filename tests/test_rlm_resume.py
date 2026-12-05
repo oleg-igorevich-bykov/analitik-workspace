@@ -113,6 +113,33 @@ class RLMResumeTests(unittest.TestCase):
                           ("rlm_execute", "session-1"), ("rlm_end", "session-1")])
         self.assertEqual(self.index.toolkit_queries, ["ВЫБРАТЬ 7 КАК Количество"])
 
+    def test_resume_legacy_http_errors_blocks_same_code_after_worker_restart(self):
+        for code, status in (("step_500()", "HTTP Error 500: Internal Server Error"),
+                             ("step_502()", "HTTP Error 502: Bad Gateway")):
+            with self.subTest(status=status):
+                with tempfile.TemporaryDirectory() as directory:
+                    self.db = Path(directory) / "history.sqlite"
+                    app = self.workplace()
+                    self.start(app, tool("repeat", "rlm_execute", code=code))
+                    turn = app.journal.active("owner", "thread")["id"]
+                    app.journal.record(turn, "tool", {"id": "old-error", "name": "rlm_execute", "args": {"code": code}})
+                    app.journal.record(turn, "dispatch", {"id": "old-error", "name": "rlm_execute", "args": {"code": code}})
+                    app.journal.record(turn, "result", {"id": "old-error", "result": {"error": status}, "error": True})
+                    before = len(self.index.calls)
+
+                    def finish(_, messages, *_args):
+                        replies = {m["tool_call_id"]: json.loads(m["content"]) for m in messages if m["role"] == "tool"}
+                        self.assertTrue(replies["repeat"]["execution_unknown"])
+                        self.assertEqual(replies["repeat"]["error_kind"], "repeated_failure")
+                        return {"role": "assistant", "content": "Повтор отменён."}
+
+                    resumed = self.workplace(recover=True)
+                    self.resume(resumed, finish)
+                    self.assertEqual([name for name, _, _ in self.index.calls[before:]], ["rlm_end"])
+                    results = [event["data"]["result"] for event in resumed.journal.events(turn)
+                               if event["kind"] == "result"]
+                    self.assertTrue(results[-1]["execution_unknown"])
+
     def test_expired_session_reopens_and_agent_adapts_only_pending_work(self):
         app = self.workplace()
         self.start(app, tool("next", "rlm_execute", code="print(answer)"),

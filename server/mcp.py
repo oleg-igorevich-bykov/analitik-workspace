@@ -111,6 +111,10 @@ class MCP:
         if isinstance(value, str):
             with suppress(ValueError):
                 value = json.loads(value)
+        if name == "rlm_help" and isinstance(value, dict):
+            details = value.get("result")
+            if isinstance(details, dict) and details.get("error"):
+                raise MCPToolError({**value, "error": details["error"]})
         if result.get("isError") or isinstance(value, dict) and (value.get("error") or value.get("success") is False):
             raise MCPToolError(value)
         return value

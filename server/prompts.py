@@ -32,6 +32,11 @@ RLM_SEARCH_HINT = (
 
 def task_hints(question, available):
     hints = []
+    if "rlm_execute" in available:
+        hints.append(
+            "Песочница RLM запрещает импорт subprocess и glob. Для поиска используй search или git_search, "
+            "для чтения — read_file или read_procedure. Проверь сигнатуру через rlm_help(helpers=[имя])."
+        )
     if DATA_TASK.search(question) and "execute_query" in available:
         hints.append(
             "Если вопрос требует фактических записей, через get_metadata найди точные имена объекта и полей, "

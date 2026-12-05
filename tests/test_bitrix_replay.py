@@ -194,6 +194,53 @@ def replay_journal(path, window):
 
 
 class BitrixReplayTests(unittest.TestCase):
+    def test_reports_sandbox_help_and_module_errors(self):
+        start = completion_call("start", "rlm_start", {})
+        denied = [
+            completion_call(module, "rlm_execute", {"code": f"import {module}"})
+            for module in ("subprocess", "glob")
+        ]
+        help_call = completion_call("discovery", "rlm_help", {"topic": "discovery"})
+        valid_help = completion_call("menu", "rlm_help", {"format": "compact"})
+        module_call = completion_call("common", "rlm_execute", {
+            "code": "find_module('Example', module_type='CommonModule')",
+        })
+        trace = "Traceback (most recent call last):\n" + '  File "<rlm-sandbox>", line 1\n' * 100
+        errors = {
+            module: trace + f"ImportError: Import of '{module}' is not allowed in the sandbox\n"
+            for module in ("subprocess", "glob")
+        }
+        category = trace + ("ValueError: module_type='CommonModule' — это категория. "
+                            "Используй find_module(category='CommonModules'); допустимые module_type: Module\n")
+        help_failure = {"mode": "topic", "result": {"topic": "discovery", "error": "unknown", "suggestions": []},
+                        "warnings": []}
+        status, requests, emitted, _, events, results = replay(
+            [[start], [*denied, help_call, valid_help, module_call]],
+            [("rlm_start", envelope({"session_id": "test"})),
+             *[("rlm_execute", envelope({"stdout": "", "error": reason})) for reason in errors.values()],
+             ("rlm_help", envelope(json.dumps(help_failure))),
+             ("rlm_help", envelope({"mode": "menu", "result": {"available_topics": ["код"]}})),
+             ("rlm_execute", envelope({"stdout": "", "error": category}))],
+        )
+        self.assertEqual(status, "done")
+        system = requests[0][0][0]["content"]
+        self.assertIn("subprocess", system)
+        self.assertIn("glob", system)
+        messages = requests[-1][0]
+        displayed = [data["error"] for kind, data in emitted if kind == "result"]
+        self.assertEqual(displayed, [False, True, True, True, False, True])
+        for module in errors:
+            feedback = received(messages, module)
+            self.assertIn(module, feedback["error"])
+            self.assertIn("sandbox", feedback["error"])
+            self.assertIn("read_file", feedback["hint"])
+            self.assertTrue(any(value["result"].get("error") == errors[module] for value in results.values()))
+        self.assertIn("format", received(messages, "discovery")["hint"])
+        self.assertIn("helpers", received(messages, "discovery")["hint"])
+        self.assertIn("category='CommonModules'", received(messages, "common")["hint"])
+        self.assertTrue(any(event["data"].get("response", {}).get("isError") is False
+                            for event in events if event["kind"] == "mcp_response"))
+
     def test_exact_question_offers_code_investigation_and_metadata_lookup(self):
         status, requests, *_ = replay([], [])
         self.assertEqual(status, "done")
@@ -216,16 +263,19 @@ class BitrixReplayTests(unittest.TestCase):
             "code": "find_event_subscriptions('ЗаказПокупателя', source='EventSubscriptions')",
         })
         transport = completion_call("transport", "rlm_execute", {"code": "print('ready')"})
+        gateway = completion_call("gateway", "rlm_execute", {"code": "find_definition('example')"})
+        repeat = completion_call("repeat", "rlm_execute", {"code": "find_definition('example')", "domains": ["код"]})
         success = completion_call("read", "rlm_execute", {"code": "print('line 25')"})
         diagnostic = {"error": "TypeError: find_event_subscriptions() got an unexpected keyword argument 'source'",
                       "stdout": "15 | Процедура ПриЗаписиЗаказаПокупателя()"}
-        status, requests, emitted, calls, _, results = replay(
-            [[start], [invalid, signature, transport], [success]],
+        status, requests, emitted, calls, events, results = replay(
+            [[start], [invalid, signature, transport, gateway], [repeat, success]],
             [
                 ("rlm_start", envelope({"session_id": "fixture-session"})),
                 ("get_metadata", envelope({"error": "Неизвестный тип метаданных: EventSubscription"}, failed=True)),
                 ("rlm_execute", envelope(diagnostic)),
                 ("rlm_execute", 500),
+                ("rlm_execute", 502),
                 ("rlm_execute", envelope({"stdout": "25 | Запись.ПопытокПередачи = 0;"})),
             ],
         )
@@ -241,10 +291,18 @@ class BitrixReplayTests(unittest.TestCase):
         uncertain = received(messages, "transport")
         self.assertEqual(uncertain.get("error_kind"), "server_error")
         self.assertIs(uncertain.get("execution_unknown"), True)
+        self.assertEqual(uncertain.get("http_status"), 500)
+        self.assertEqual(received(messages, "gateway")["http_status"], 502)
+        self.assertEqual(received(messages, "repeat")["error_kind"], "repeated_failure")
         self.assertEqual([args["code"] for name, args in calls if name == "rlm_execute"].count("print('ready')"), 1)
+        self.assertEqual([args["code"] for name, args in calls if name == "rlm_execute"].count("find_definition('example')"), 1)
         self.assertIn("ПопытокПередачи = 0", received(messages, "read")["stdout"])
         failures = [payload for kind, payload in emitted if kind == "result" and payload["error"]]
-        self.assertEqual(len(failures), 3)
+        self.assertEqual(len(failures), 5)
+        journal_results = [event["data"] for event in events if event["kind"] == "result"]
+        self.assertTrue(any(entry.get("feedback", {}).get("http_status") == 502 and
+                            entry["full_result"]["error"].startswith("HTTP Error 502") for entry in journal_results))
+        self.assertTrue(any(entry["result"].get("error_kind") == "repeated_failure" for entry in journal_results))
         self.assertTrue(any(entry["result"].get("stdout") == diagnostic["stdout"]
                             for entry in results.values() if isinstance(entry["result"], dict)))
 

@@ -3,10 +3,16 @@ param(
     [Parameter(Mandatory)][string]$Backend,
     [Parameter(Mandatory)][string]$Output,
     [Parameter(Mandatory)][version]$Version,
-    [Parameter(Mandatory)][string]$SigningKey
+    [Parameter(Mandatory)][string]$SigningKey,
+    [string]$ReleaseTag,
+    [switch]$UpdateTest
 )
 
 $ErrorActionPreference = 'Stop'
+if (!$ReleaseTag) { $ReleaseTag = "v$Version" }
+if ($ReleaseTag -cne "$Version" -and $ReleaseTag -cne "v$Version") {
+    throw "ReleaseTag must be $Version or v$Version and match the published GitHub tag."
+}
 $sdk = (Resolve-Path -LiteralPath $WebViewSdk).Path
 $backendDirectory = (Resolve-Path -LiteralPath $Backend).Path
 if (!(Test-Path -LiteralPath (Join-Path $backendDirectory 'AnalitikWorkspaceServer.exe'))) { throw 'Expected a packaged backend.' }
@@ -20,12 +26,15 @@ $forms = Join-Path $sdk 'lib\net462\Microsoft.Web.WebView2.WinForms.dll'
 $sources = Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.cs' | Select-Object -ExpandProperty FullName
 $desktopManifest = Join-Path $PSScriptRoot 'AnalitikWorkspace.manifest'
 $icon = Join-Path $PSScriptRoot '..\web\src\assets\app.ico'
-& $compiler /nologo /target:winexe /platform:x64 /codepage:65001 "/out:$app\AnalitikWorkspace.exe" "/win32manifest:$desktopManifest" "/win32icon:$icon" "/resource:$icon,AnalitikWorkspace.ico" /reference:System.Net.Http.dll /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll "/reference:$core" "/reference:$forms" @sources
+$compileOptions = @()
+if ($UpdateTest) { $compileOptions += '/define:UPDATE_TEST' }
+& $compiler /nologo /target:winexe /platform:x64 /codepage:65001 "/out:$app\AnalitikWorkspace.exe" "/win32manifest:$desktopManifest" "/win32icon:$icon" "/resource:$icon,AnalitikWorkspace.ico" /reference:System.Net.Http.dll /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll "/reference:$core" "/reference:$forms" @compileOptions @sources
 if ($LASTEXITCODE -ne 0) { throw 'Desktop compilation failed.' }
 Copy-Item -LiteralPath $core,$forms,(Join-Path $sdk 'runtimes\win-x64\native\WebView2Loader.dll'),(Join-Path $sdk 'LICENSE.txt') -Destination $app
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'AnalitikWorkspace.exe.config') -Destination $app
 Copy-Item -LiteralPath $backendDirectory -Destination (Join-Path $app 'server') -Recurse
 [IO.File]::WriteAllText((Join-Path $app 'version.txt'), $Version.ToString())
+[IO.File]::WriteAllText((Join-Path $app 'release-tag.txt'), $ReleaseTag)
 
 $rsa = [Security.Cryptography.RSA]::Create(3072)
 try {

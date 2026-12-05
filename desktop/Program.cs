@@ -2,11 +2,14 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Net;
 using System.Net.Http;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
@@ -16,14 +19,37 @@ internal static class Program
     internal static readonly string Root = AppDomain.CurrentDomain.BaseDirectory;
     internal static readonly string Profile = Path.Combine(Environment.GetEnvironmentVariable("LOCALAPPDATA") ??
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AnalitikWorkspace");
+    internal static readonly string Version = ReadVersion();
+
+    private static string ReadVersion()
+    {
+        try { return DesktopUpdate.ReadVersion(Root).ToString(); }
+        catch (IOException) { return "сборка разработки"; }
+        catch (FormatException) { return "сборка разработки"; }
+        catch (ArgumentException) { return "сборка разработки"; }
+        catch (OverflowException) { return "сборка разработки"; }
+        catch (UnauthorizedAccessException) { return "сборка разработки"; }
+    }
+
+    private static string InstanceSuffix()
+    {
+#if UPDATE_TEST
+        using (var sha = SHA256.Create())
+            return ".Test." + Convert.ToBase64String(sha.ComputeHash(Encoding.UTF8.GetBytes(
+                Path.GetFullPath(Profile).ToUpperInvariant()))).Replace('/', '_');
+#else
+        return "";
+#endif
+    }
 
     [STAThread]
     private static void Main(string[] args)
     {
         if (DesktopUpdate.RunHandoff(args) || DesktopUpdate.Redirect(args)) return;
         bool first;
-        using (var activate = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\AnalitikWorkspace.Activate"))
-        using (var mutex = new Mutex(true, @"Local\AnalitikWorkspace.Desktop", out first))
+        string group = InstanceSuffix();
+        using (var activate = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\AnalitikWorkspace.Activate" + group))
+        using (var mutex = new Mutex(true, @"Local\AnalitikWorkspace.Desktop" + group, out first))
         {
             if (!first) { activate.Set(); return; }
             Application.EnableVisualStyles();
@@ -42,17 +68,33 @@ internal sealed class DesktopWindow : Form
     private readonly Bitmap quitIcon;
     private readonly NotifyIcon tray;
     private readonly RegisteredWaitHandle activation;
-    private readonly HttpClient http = new HttpClient(new HttpClientHandler { UseProxy = false });
+    private readonly HttpClient http = new HttpClient(new HttpClientHandler { UseProxy = false }) {
+        Timeout = TimeSpan.FromSeconds(5)
+    };
+    private readonly CancellationTokenSource lifetime = new CancellationTokenSource();
+    private readonly JavaScriptSerializer json = new JavaScriptSerializer();
+    private readonly System.Windows.Forms.Timer updateTimer = new System.Windows.Forms.Timer { Interval = 250 };
+    private readonly Stopwatch noticeTime = new Stopwatch();
     private readonly string[] arguments;
+    private DesktopUpdate.Snapshot update = new DesktopUpdate.Snapshot("none");
+    private DesktopUpdate.Snapshot installedNotice;
+    private DesktopUpdate.Snapshot restartStatus;
+    private string candidateTag;
     private Process server;
     private Uri address;
+    private bool navigationSucceeded;
+    private bool updateListenerReady;
+    private bool updateUiReady;
+    private bool candidateReported;
+    private bool updateRunning;
+    private bool restarting;
     private bool closing;
     private bool resourcesDisposed;
 
     public DesktopWindow(EventWaitHandle activate, string[] args)
     {
         arguments = args;
-        Text = "Аналитик 1С";
+        Text = "Аналитик 1С " + Program.Version;
         Width = 1250;
         Height = 880;
         MinimumSize = new Size(680, 480);
@@ -67,13 +109,16 @@ internal sealed class DesktopWindow : Form
         quitIcon = MenuIcon(true);
         menu.Items.Add("Открыть окно", openIcon, (sender, e) => OpenWindow());
         menu.Items.Add("Завершить работу", quitIcon, async (sender, e) => await Quit());
-        tray = new NotifyIcon { Icon = trayIcon, Text = Text, ContextMenuStrip = menu };
+        tray = new NotifyIcon { Icon = trayIcon, Text = "Аналитик 1С", ContextMenuStrip = menu };
         tray.MouseClick += (sender, e) => { if (e.Button == MouseButtons.Left) OpenWindow(); };
         tray.BalloonTipClicked += (sender, e) => OpenWindow();
         var handle = Handle;
         activation = ThreadPool.RegisterWaitForSingleObject(activate,
             (sender, timedOut) => { if (!IsDisposed) BeginInvoke((Action)OpenWindow); }, null, -1, false);
         Shown += async (sender, e) => await Start();
+        updateTimer.Tick += (sender, e) => OnUpdateTick();
+        VisibleChanged += (sender, e) => TrackNoticeTime();
+        Resize += (sender, e) => TrackNoticeTime();
         FormClosing += (sender, e) => {
             if (!closing && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); }
         };
@@ -110,13 +155,14 @@ internal sealed class DesktopWindow : Form
         try
         {
             Directory.CreateDirectory(Program.Profile);
-            if (await DesktopUpdate.TryStart(arguments)) { Exit(); return; }
             var environment = await CoreWebView2Environment.CreateAsync(null, Path.Combine(Program.Profile, "WebView2"));
             await browser.EnsureCoreWebView2Async(environment);
             string exe = Path.Combine(Program.Root, "server", "AnalitikWorkspaceServer.exe");
-            server = Process.Start(new ProcessStartInfo(exe, "--no-browser --ready-file \"" + ready + "\"") {
+            var launch = new ProcessStartInfo(exe, "--no-browser --ready-file \"" + ready + "\"") {
                 WorkingDirectory = Path.GetDirectoryName(exe), UseShellExecute = false, CreateNoWindow = true
-            });
+            };
+            launch.EnvironmentVariables["ANALITIK_APP_VERSION"] = Program.Version;
+            server = Process.Start(launch);
             var deadline = DateTime.UtcNow.AddSeconds(40);
             while (!File.Exists(ready))
             {
@@ -129,16 +175,27 @@ internal sealed class DesktopWindow : Form
             browser.CoreWebView2.NewWindowRequested += (sender, e) => { e.Handled = true; OpenExternal(e.Uri); };
             browser.CoreWebView2.NavigationStarting += (sender, e) => {
                 if (!IsLocal(e.Uri)) { e.Cancel = true; OpenExternal(e.Uri); }
+                else
+                {
+                    navigationSucceeded = false;
+                    updateListenerReady = false;
+                    updateUiReady = false;
+                    TrackNoticeTime();
+                }
             };
             browser.CoreWebView2.NavigationCompleted += (sender, e) => {
-                if (e.IsSuccess && e.HttpStatusCode == 200) DesktopUpdate.MarkHealthy(arguments);
-                else if (DesktopUpdate.IsCandidate(arguments)) BeginInvoke((Action)Exit);
+                navigationSucceeded = e.IsSuccess && e.HttpStatusCode == 200;
+                if (navigationSucceeded) CheckCandidate();
+                else if (DesktopUpdate.IsCandidate(arguments) && !candidateReported) BeginInvoke((Action)Exit);
             };
             browser.Source = address;
             tray.Visible = true;
             server.EnableRaisingEvents = true;
-            server.Exited += (sender, e) => { if (!IsDisposed) BeginInvoke((Action)Exit); };
+            server.Exited += (sender, e) => {
+                if (!IsDisposed) BeginInvoke((Action)(() => { if (!restarting) Exit(); }));
+            };
             if (server.HasExited) Exit();
+            else if (!DesktopUpdate.IsCandidate(arguments)) CheckForUpdate(false);
         }
         catch (Exception error) { startupError = error; }
         finally { File.Delete(ready); }
@@ -180,12 +237,103 @@ internal sealed class DesktopWindow : Form
 
     private void OnMessage(object sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
-        if (!IsLocal(e.Source)) return;
+        if (!IsLocal(e.Source) || closing) return;
         string message;
         try { message = e.TryGetWebMessageAsString(); }
         catch (ArgumentException) { return; }
         if (message == "task-done") tray.ShowBalloonTip(5000, Text, "Задача завершена", ToolTipIcon.Info);
         if (message == "task-limit") tray.ShowBalloonTip(5000, Text, "Лимит вызовов исчерпан. Задачу можно продолжить.", ToolTipIcon.Warning);
+        if (message == "desktop-update:get-state")
+        {
+            updateListenerReady = true;
+            PublishUpdate();
+            TrackNoticeTime();
+        }
+        if (message == "desktop-update:ui-ready")
+        {
+            updateUiReady = true;
+            CheckCandidate();
+        }
+        if (message == "desktop-update:retry" && update.status == "error" && !restarting)
+            CheckForUpdate(true);
+        if (message == "desktop-update:restart" && update.status == "ready" && installedNotice == null && !restarting)
+            RestartForUpdate();
+        if (message == "desktop-update:release-notes" && installedNotice != null)
+        {
+            try { OpenExternal(DesktopUpdate.ReleaseNotes(installedNotice.Tag)); }
+            catch (Exception error) { MessageBox.Show(this, error.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Error); }
+        }
+    }
+
+    private void CheckCandidate()
+    {
+        if (candidateReported || !navigationSucceeded || !updateUiReady || !DesktopUpdate.IsCandidate(arguments)) return;
+        try
+        {
+            DesktopUpdate.MarkHealthy(arguments);
+            candidateReported = true;
+            candidateTag = DesktopUpdate.CandidateTag(arguments);
+            if (candidateTag != null) updateTimer.Start();
+            else CheckForUpdate(false);
+        }
+        catch (Exception error)
+        {
+            Trace.WriteLine(error);
+            Exit();
+        }
+    }
+
+    private void OnUpdateTick()
+    {
+        if (candidateTag != null && DesktopUpdate.IsActivated(candidateTag))
+        {
+            installedNotice = new DesktopUpdate.Snapshot("installed", candidateTag);
+            candidateTag = null;
+            PublishUpdate();
+            TrackNoticeTime();
+            CheckForUpdate(false);
+        }
+        if (noticeTime.Elapsed < TimeSpan.FromSeconds(60)) return;
+        installedNotice = null;
+        noticeTime.Stop();
+        updateTimer.Stop();
+        PublishUpdate();
+    }
+
+    private void TrackNoticeTime()
+    {
+        if (installedNotice != null && Visible && WindowState != FormWindowState.Minimized && updateListenerReady)
+            noticeTime.Start();
+        else noticeTime.Stop();
+    }
+
+    private void PublishUpdate()
+    {
+        if (updateListenerReady && !closing && !resourcesDisposed)
+            browser.CoreWebView2.PostWebMessageAsJson(json.Serialize(installedNotice ?? restartStatus ?? update));
+    }
+
+    private async void CheckForUpdate(bool retry)
+    {
+        if (updateRunning || closing) return;
+        updateRunning = true;
+        restartStatus = null;
+        if (retry)
+        {
+            update = new DesktopUpdate.Snapshot("none");
+            PublishUpdate();
+        }
+        try
+        {
+            var progress = new Progress<DesktopUpdate.Snapshot>(snapshot => {
+                update = snapshot;
+                PublishUpdate();
+            });
+            var cancellation = lifetime.Token;
+            await Task.Run(() => DesktopUpdate.Check(progress, cancellation, retry), cancellation);
+        }
+        catch (OperationCanceledException) { }
+        finally { updateRunning = false; }
     }
 
     private void OpenWindow()
@@ -197,20 +345,97 @@ internal sealed class DesktopWindow : Form
 
     private async Task Quit()
     {
+        if (restarting) return;
         if (address == null) { Exit(); return; }
         try
         {
-            var html = await http.GetStringAsync(address);
-            var token = Regex.Match(html, "<meta name=\"workspace\" content=\"([^\"]+)\">");
-            if (!token.Success) throw new InvalidOperationException("Сервер не предоставил ключ текущего сеанса.");
-            using (var request = new HttpRequestMessage(HttpMethod.Post, new Uri(address, "/api/quit")))
-            {
-                request.Headers.Add("X-Workspace", token.Groups[1].Value);
-                request.Content = new StringContent("{}", Encoding.UTF8, "application/json");
-                using (var response = await http.SendAsync(request)) response.EnsureSuccessStatusCode();
-            }
+            string token = await WorkspaceToken();
+            using (var response = await PostWorkspace("/api/quit", token)) response.EnsureSuccessStatusCode();
         }
         catch (Exception error) { MessageBox.Show(this, error.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Error); }
+    }
+
+    private async Task<string> WorkspaceToken()
+    {
+        var html = await http.GetStringAsync(address);
+        var token = Regex.Match(html, "<meta name=\"workspace\" content=\"([^\"]+)\">");
+        if (!token.Success) throw new InvalidOperationException("Сервер не предоставил ключ текущего сеанса.");
+        return token.Groups[1].Value;
+    }
+
+    private async Task<HttpResponseMessage> PostWorkspace(string path, string token)
+    {
+        using (var request = new HttpRequestMessage(HttpMethod.Post, new Uri(address, path)))
+        {
+            request.Headers.Add("X-Workspace", token);
+            request.Content = new StringContent("{}", Encoding.UTF8, "application/json");
+            return await http.SendAsync(request);
+        }
+    }
+
+    private async void RestartForUpdate()
+    {
+        restarting = true;
+        string tag = update.Tag;
+        string token = null;
+        Process handoff = null;
+        bool reserveAttempted = false;
+        bool shutdownRequested = false;
+        Exception restartError = null;
+        restartStatus = null;
+        try
+        {
+            token = await WorkspaceToken();
+            reserveAttempted = true;
+            using (var response = await PostWorkspace("/api/update/restart", token))
+            {
+                if (response.StatusCode == HttpStatusCode.Conflict)
+                {
+                    restartStatus = new DesktopUpdate.Snapshot("ready", tag, percent: 100,
+                        message: "Дождитесь завершения текущего ответа или записи в 1С и повторите перезапуск.");
+                    FinishRestart(handoff);
+                    return;
+                }
+                response.EnsureSuccessStatusCode();
+            }
+            handoff = DesktopUpdate.BeginHandoff(tag);
+            shutdownRequested = true;
+            using (var response = await PostWorkspace("/api/quit", token)) response.EnsureSuccessStatusCode();
+            if (!await Task.Run(() => server.WaitForExit(18000)))
+                throw new InvalidOperationException("Сервер не завершил работу для обновления.");
+            Exit();
+        }
+        catch (Exception error) { restartError = error; }
+        try
+        {
+            if (restartError == null) return;
+            Trace.WriteLine(restartError);
+            if (shutdownRequested && server.HasExited)
+            {
+                Exit();
+                return;
+            }
+            if (handoff != null && !handoff.HasExited) handoff.Kill();
+            if (reserveAttempted)
+                using (var response = await PostWorkspace("/api/update/cancel", token)) response.EnsureSuccessStatusCode();
+            restartStatus = new DesktopUpdate.Snapshot("ready", tag, percent: 100,
+                message: "Не удалось перезапустить приложение. " + restartError.Message);
+        }
+        catch (Exception cleanupError)
+        {
+            Trace.WriteLine(cleanupError);
+            restartStatus = new DesktopUpdate.Snapshot("ready", tag, percent: 100,
+                message: "Не удалось завершить перезапуск. " + cleanupError.Message);
+        }
+        finally { FinishRestart(handoff); }
+    }
+
+    private void FinishRestart(Process handoff)
+    {
+        if (handoff != null) handoff.Dispose();
+        restarting = false;
+        if (!closing && !resourcesDisposed && server.HasExited) Exit();
+        PublishUpdate();
     }
 
     private void Exit() { closing = true; Close(); }
@@ -220,6 +445,8 @@ internal sealed class DesktopWindow : Form
         if (disposing && !resourcesDisposed)
         {
             resourcesDisposed = true;
+            lifetime.Cancel();
+            updateTimer.Dispose();
             activation.Unregister(null);
             tray.Visible = false;
             tray.ContextMenuStrip.Dispose();
@@ -233,6 +460,7 @@ internal sealed class DesktopWindow : Form
                 if (!server.HasExited) server.Kill();
                 server.Dispose();
             }
+            lifetime.Dispose();
         }
         base.Dispose(disposing);
         if (disposing) appIcon.Dispose();

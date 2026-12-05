@@ -23,15 +23,17 @@ export function ContextMeter({usage, profile}) {
   const occupied = Math.min(input, budget);
   const free = budget - occupied;
   const percent = Math.round(input / windowSize * 100);
+  const maximum = number.format(windowSize);
   const label = usage
-    ? `Контекст · ${usage.source === "estimate" ? "≈" : ""}${number.format(input)} из ${number.format(windowSize)} · ${percent}%`
-    : `Окно контекста · ${number.format(windowSize)} токенов`;
+    ? `${usage.source === "estimate" ? "≈" : ""}${number.format(input)} / ${maximum} · ${percent}%`
+    : `${maximum} токенов`;
   const reserveLabel = `Резерв на ответ — ${number.format(reserve)} токенов.`;
   const source = sourceLabels[usage?.source];
-  const windowSource = windowSources[usage?.window_source ?? profile.context_source];
+  const windowSourceKey = usage?.window_source ?? profile.context_source;
+  const windowSource = windowSources[windowSourceKey];
   return <div className="context-meter">
     <details>
-      <summary title={[windowSource, source, reserveLabel].filter(Boolean).join(" ")}>
+      <summary aria-label={`Окно контекста · ${label}`} title={[windowSource, source, reserveLabel].filter(Boolean).join(" ")}>
         <Icon name="layers" />
         <span className="context-label" role="status">{label}</span>
         {usage?.compression && <span className="context-compression">
@@ -46,6 +48,7 @@ export function ContextMeter({usage, profile}) {
         {usage?.blocked && <span>Входной бюджет превышен.</span>}
       </div>
     </details>
+    {windowSourceKey === "fallback" && <span className="context-fallback" title={windowSource}>Запасное окно</span>}
     <div className="context-track" aria-hidden="true">
       <span className={usage?.blocked ? "context-used context-over" : "context-used"} style={{flexGrow: occupied}} />
       <span className="context-free" style={{flexGrow: free}} />

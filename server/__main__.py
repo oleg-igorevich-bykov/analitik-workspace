@@ -91,11 +91,22 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.quit_requested.set()
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
                 return
+            if path == "/api/update/restart":
+                if app.reserve_restart():
+                    self.send(200, {"ok": True})
+                else:
+                    self.send(409, {"error": "Дождитесь завершения текущей операции и повторите перезапуск."})
+                return
+            if path == "/api/update/cancel":
+                app.cancel_restart()
+                self.send(200, {"ok": True})
+                return
             if path == "/api/state":
                 choices = [{"name": name, "connection": f'File="{db["target"]}";' if db["mode"] == "/F"
                             else f'Srvr="{db["target"].rsplit(chr(92), 1)[0]}";Ref="{db["target"].rsplit(chr(92), 1)[1]}";'}
                            for name, db in databases().items() if db["mode"] == "/F" or chr(92) in db["target"]]
                 self.send(200, {"git": GIT, "gateway": GATEWAY, "presets": PRESETS,
+                                "app_version": app.app_version,
                                 "bases": choices, "profile": self.server.profiles.public(),
                                 "model_profiles": self.server.profiles.public_profiles(),
                                 "tool_limit": app.tool_limit, "max_tool_limit": MAX_TOOL_LIMIT,
@@ -131,10 +142,10 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/api/thread/result":
                     self.send(200, redact(app.journal.result(app.scope, thread_id, data["id"])))
                     return
-                thread = app.thread(thread_id, self.server.profiles.current())
                 if path == "/api/thread":
-                    self.send(200, thread)
+                    self.send(200, app.thread(thread_id, self.server.profiles.current()))
                     return
+                thread = app.thread(thread_id)
                 if not thread["title"]:
                     raise ValueError("В этом диалоге пока нет сообщений.")
                 turns = app.journal.turns(app.scope, thread_id)

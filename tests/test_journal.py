@@ -120,6 +120,41 @@ class JournalTests(unittest.TestCase):
         self.assertTrue(result.startswith(b"%PDF-"))
         self.assertGreater(len(result), 10000)
 
+    def test_markdown_keeps_execution_versions_and_resolved_profiles_after_updates(self):
+        self.begin()
+        self.app.context.update(index="fixture-index", project="fixture-project")
+        profile = {"model": "glm-5.3-flash", "url": "https://api.z.ai/private-path",
+                   "key": "TEST_ONLY_MODEL_KEY", "context_mode": "auto", "context_source": "catalog",
+                   "context_window": 1_000_000, "response_reserve": 8192}
+
+        def answer_on(version, *answers, **request):
+            with patch.dict("os.environ", {"ANALITIK_APP_VERSION": version}):
+                worker = Workplace(self.db, recover=True)
+            worker.context, worker.scope = self.app.context, "owner"
+            with patch("server.workplace.MCP", side_effect=OSError("offline")), \
+                    patch.object(worker, "toolkit_connection", side_effect=OSError("offline")), \
+                    patch("server.agent.completion", side_effect=answers):
+                worker.answer({"thread": "thread", "profile": profile, **request}, lambda *_: None, threading.Event())
+            return worker
+
+        answer_on("1.0.5", {"role": "assistant", "content": "Старый ответ"}, resume=True)
+        with self.assertRaisesRegex(OSError, "network"):
+            answer_on("1.0.5", OSError("network"), question="Второй вопрос")
+        worker = answer_on("1.0.6", {"role": "assistant", "content": "Продолжение"}, resume=True)
+        turns = worker.journal.turns("owner", "thread")
+        self.assertEqual(turns[1]["meta"]["app_version"], "1.0.5")
+        self.assertEqual(turns[1]["meta"]["context_window"], 1_000_000)
+        with patch.dict("os.environ", {"ANALITIK_APP_VERSION": "1.0.7"}):
+            later = Workplace(self.db)
+        later.context, later.scope = self.app.context, "owner"
+        rendered = markdown(later.thread("thread"), self.context, later.journal.turns("owner", "thread")).decode()
+        self.assertIn("Версия не записана", rendered)
+        self.assertIn("1.0.5 → 1.0.6", rendered)
+        for fragment in ("api.z.ai", "glm-5.3-flash", "1 000 000", "8 192", "каталог", "Контекст"):
+            self.assertIn(fragment, rendered)
+        for private in ("TEST_ONLY_MODEL_KEY", "private-path", "1.0.7"):
+            self.assertNotIn(private, rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

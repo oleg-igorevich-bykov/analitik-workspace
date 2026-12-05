@@ -23,6 +23,7 @@ from .journal import Journal, previous_rlm_session, project as project_events
 from .exports import NAMES as EXPORT_NAMES, TOOLS as EXPORT_TOOLS, make
 from .launcher import launch_client
 from .mcp import MCP, MCPToolError, execution_limit_exceeded, transport_error_kind
+from .model_limits import profile_diagnostics
 from .prompts import DEFAULT_PROMPT, REQUIRED_PROMPT, task_hints
 from .session import ActiveSession, restore_login, save_login
 from .toolkit import Toolkit
@@ -139,11 +140,14 @@ def close_client(process):
 class Workplace:
     def __init__(self, state_file, *, recover=False, tool_limit=TOOL_LIMIT, session_file=None, credentials_file=None):
         self.state_file = state_file
+        self.app_version = os.environ.get("ANALITIK_APP_VERSION", "").strip() or "сборка разработки"
         self.login = self.context = self.kit = self.process = None
         self.git = GIT
         self.gateway = GATEWAY
         self.repos = []
         self.run_lock = threading.Lock()
+        self.restart_lock = threading.Lock()
+        self.restart_reserved = False
         self.stopping = threading.Event()
         self.tool_limit = tool_limit
         self.agent_prompt = ""
@@ -177,6 +181,19 @@ class Workplace:
                         self.agent_prompt = prompt
         self.journal = Journal(self, recover)
         self.writes = Writes(self, recover)
+
+    def reserve_restart(self):
+        # Keep the operation lock held across requests until handoff or cancellation.
+        with self.restart_lock:
+            if not self.restart_reserved:
+                self.restart_reserved = self.run_lock.acquire(blocking=False)
+            return self.restart_reserved
+
+    def cancel_restart(self):
+        with self.restart_lock:
+            if self.restart_reserved:
+                self.restart_reserved = False
+                self.run_lock.release()
 
     def set_chat_settings(self, limit, prompt=None):
         if type(limit) is not int or not 1 <= limit <= MAX_TOOL_LIMIT:
@@ -608,6 +625,7 @@ class Workplace:
         title, display, history = self.load(thread)
         active = self.journal.active(self.scope, thread)
         context = self.context
+        execution = {"app_version": self.app_version, **profile_diagnostics(profile)}
         if data.get("resume"):
             if not active:
                 raise ValueError("В этом диалоге нет прерванного ответа.")
@@ -617,7 +635,7 @@ class Workplace:
             question = active["original"]["question"]
             original = active["original"]
             snapshot = active["snapshot"]
-            self.journal.status(turn, "running", "Продолжение сохранённого ответа.")
+            self.journal.status(turn, "running", "Продолжение сохранённого ответа.", execution=execution)
         elif active:
             raise ValueError("В этом диалоге есть прерванный ответ. Нажмите «Продолжить».")
         else:
@@ -639,7 +657,7 @@ class Workplace:
             if images:
                 question_with_data = [{"type": "text", "text": question_with_data}, *images]
             snapshot = {"messages": [*history, {"role": "user", "content": question_with_data}], "pending": []}
-            meta = {"project": context["repo"], "base": context["base"], "branch": "main", "model": profile["model"]}
+            meta = {"project": context["repo"], "base": context["base"], "branch": "main", **execution}
             turn = self.journal.begin(self.scope, thread, title or " ".join(question.split())[:74], original, snapshot, meta)
 
         def track(kind, payload):
@@ -719,8 +737,8 @@ class Workplace:
                             spec = {"type": "object", "properties": {}, "additionalProperties": False}
                         description = tool.get("description") or name
                         if name == "rlm_help":
-                            description += (" Справка по помощникам индекса: проверь сигнатуру и структуру результата "
-                                            "перед новым вызовом.")
+                            description += (" Запроси перечень через rlm_help(format='compact') или справку "
+                                            "по помощнику через rlm_help(helpers=[имя]).")
                         tools.append(schema(name, description, spec))
                         dispatch[name] = client
                         schemas[name] = spec

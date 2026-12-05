@@ -220,9 +220,15 @@ def restore_failed_calls(failed_calls, events):
                 if restored.get(exact, {}).get("execution_unknown"):
                     restored[execution] = restored.pop(exact)
         elif event["kind"] == "result" and (execution := executions.get(data.get("id"))):
-            # An older checkpoint may lack a record for an explicitly uncertain MCP reply.
+            # Older checkpoints kept transport errors as plain text without an uncertainty flag.
             for result in (data.get("result"), data.get("full_result")):
-                if isinstance(result, dict) and result.get("execution_unknown") is True:
+                if not isinstance(result, dict):
+                    continue
+                unknown = result.get("execution_unknown") is True
+                if not unknown and data.get("error"):
+                    feedback, _ = tool_feedback("rlm_execute", result, None)
+                    unknown = feedback.get("execution_unknown") is True
+                if unknown:
                     restored[execution] = {"tool": "rlm_execute", "execution_unknown": True}
                     break
     return restored
@@ -238,8 +244,11 @@ def tool_feedback(name, result, error):
         trace = trace.rsplit("\n", 1)[-1].strip()
     lower = trace.casefold()
     kind = transport_error_kind(error) if name in REMOTE_TOOLS else None
+    http_status = error.code if isinstance(error, HTTPError) and name in REMOTE_TOOLS else None
     # Some MCP implementations return a diagnostic from an upstream HTTP call as text.
     if not kind and name in REMOTE_TOOLS:
+        if match := re.match(r"http error (\d{3})\b", lower):
+            http_status = int(match[1])
         if re.match(r"http error (?:408|504)\b|timeouterror:|база не ответила за \d+ секунд", lower):
             kind = "timeout"
         elif re.match(r"http error 5\d\d\b", lower):
@@ -258,6 +267,11 @@ def tool_feedback(name, result, error):
                 "В filter передай ПолноеИмя из результата Toolkit в формате Тип.Имя. "
                 "Для meta_type используй префикс ПолноеИмя, например ПодпискаНаСобытие. "
                 "Если тип неизвестен, сначала используй name_mask без meta_type.")
+    elif name == "rlm_help" and isinstance(result.get("result"), dict) and result["result"].get("error"):
+        kind, repeated = "invalid_help_request", True
+        hint = ("Запроси меню доступных тем через rlm_help(format='compact') "
+                "или справку по помощнику через rlm_help(helpers=[имя]). "
+                "Для группы discovery используй category='discovery'.")
     elif name == "rlm_execute":
         if "unexpected keyword argument" in lower or SIGNATURE_ERROR.match(lower):
             kind, repeated = "signature", True
@@ -268,7 +282,11 @@ def tool_feedback(name, result, error):
                     "Итерируй list, у dict обращайся к ключам коллекции из сигнатуры.")
         elif re.match(r"(?:importerror: .* not allowed in the sandbox|permissionerror:)", lower):
             kind, repeated = "sandbox_restriction", True
-            hint = "Используй доступный помощник сессии через rlm_help и проверь границы его охвата."
+            hint = ("Для поиска используй search или git_search, для чтения — read_file или read_procedure. "
+                    "Проверь нужного помощника через rlm_help(helpers=[имя]).")
+        elif "module_type='commonmodule'" in lower and "category='commonmodules'" in lower:
+            kind, repeated = "invalid_arguments", True
+            hint = "Следуй рекомендации MCP: используй find_module(category='CommonModules') без module_type='CommonModule'."
     unknown = name == "rlm_execute" and (result.get("execution_unknown") is True or
                                          kind in {"timeout", "server_error", "connection_error"})
     if unknown:
@@ -284,6 +302,8 @@ def tool_feedback(name, result, error):
         feedback["hint"] = hint
     if quotes:
         feedback["provider_hint"] = "\n".join(quote[:1200] for quote in quotes)[:1200]
+    if http_status is not None:
+        feedback["http_status"] = http_status
     if unknown:
         feedback["execution_unknown"] = True
     return feedback, repeated or unknown
@@ -420,7 +440,10 @@ def run(profile, messages, tools, execute, emit, cancelled, *,
             payload = {"id": step, "result": display, "error": failed}
             if display != full:
                 payload["has_full_result"] = True
-            checkpoint("result", {**payload, "full_result": full})
+            journal_result = {**payload, "full_result": full}
+            if failed and model_result != full:
+                journal_result["feedback"] = model_result
+            checkpoint("result", journal_result)
             emit("result", payload)
             if (name == "rlm_execute" and failed and isinstance(result, dict) and not feedback.get("execution_unknown")
                     and execution_limit_exceeded(result.get("error"))):

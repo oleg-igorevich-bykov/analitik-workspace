@@ -1,6 +1,7 @@
 import base64
 from io import BytesIO
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from zipfile import ZipFile
@@ -10,6 +11,7 @@ from openpyxl import load_workbook
 from PIL import Image
 
 from server.catalog import authenticated_command
+from server.exports import TOOLS
 from server.workplace import Workplace, checked_query, rlm_start_args
 
 
@@ -29,6 +31,33 @@ class Exports(unittest.TestCase):
 
     def data(self, result):
         return self.app.artifact(self.thread, result["artifact_id"])["data"]
+
+    def test_flowchart_reports_all_overlong_labels_then_writes_png(self):
+        function = next(tool["function"] for tool in TOOLS if tool["function"]["name"] == "create_flowchart")
+        properties = function["parameters"]["properties"]
+        self.assertEqual(properties["nodes"]["items"]["properties"]["label"].get("maxLength"), 62)
+        self.assertEqual(properties["edges"]["items"]["properties"]["label"].get("maxLength"), 40)
+        payload = {"title": "Пример проверки заявки",
+                   "nodes": [{"id": "start", "kind": "start", "label": "н" * 78},
+                             {"id": "q1", "kind": "decision", "label": "Заявка подтверждена?"},
+                             {"id": "end", "kind": "end", "label": "Завершение обработки"}],
+                   "edges": [{"source": "start", "target": "q1", "label": "п" * 45},
+                             {"source": "q1", "target": "end", "label": "да"},
+                             {"source": "q1", "target": "start", "label": "нет"},
+                             {"source": "q1", "target": "end", "label": "п" * 78}]}
+        with self.assertRaises(ValueError) as first:
+            self.export("create_flowchart", payload)
+        for field, limit in (("nodes[0].label", 62), ("edges[0].label", 40), ("edges[3].label", 40)):
+            self.assertRegex(str(first.exception), rf"{re.escape(field)}[^\n]+до {limit}")
+        payload["nodes"][0]["label"] = "Входные данные"
+        payload["edges"][3]["label"] = "п" * 40
+        payload["edges"][0]["label"] = "ввввввввввввввввввввввввввввввввввввввввв"
+        with self.assertRaisesRegex(ValueError, r"edges\[0\]\.label.*до 40"):
+            self.export("create_flowchart", payload)
+        payload["edges"][0]["label"] = "вход: учебные данные"
+        image = self.export("create_flowchart", payload)
+        with Image.open(BytesIO(self.data(image))) as output:
+            self.assertEqual(output.format, "PNG")
 
     def test_word_places_table_and_flowchart_inside_the_file(self):
         chart = self.export("create_flowchart", {"title": "Проведение документа",

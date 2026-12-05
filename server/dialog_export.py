@@ -17,6 +17,10 @@ LABELS.update(write_proposal="Предложение записи в 1С", write
               write_inspection_closed="Завершение проверки аналитиком", write_proposal_replaced="Замена предложения",
               write_preview_error="Ошибка повторного предпросмотра")
 PHASES = {"running": "Выполняется", "paused": "На паузе", "stopped": "Остановлен", "interrupted": "Прерван", "done": "Завершён"}
+MISSING_VERSION = "Версия не записана"
+CONTEXT_MODES = {"auto": "автоматический", "manual": "ручной"}
+CONTEXT_SOURCES = {"provider": "метаданные провайдера", "catalog": "каталог модели",
+                   "manual": "ручная настройка", "fallback": "запасное окно"}
 
 
 def redact(value):
@@ -32,17 +36,58 @@ def redact(value):
     return value
 
 
-def diagnostics(turns):
-    for i, turn in enumerate(turns, 1):
+def executions(turn):
+    yield turn["meta"]
+    for event in turn["events"]:
+        if event["kind"] == "status" and "execution" in event["data"]:
+            yield event["data"]["execution"]
+
+
+def execution_version(execution):
+    return redact(execution.get("app_version") or MISSING_VERSION)
+
+
+def execution_details(execution):
+    def tokens(value):
+        return f"{value:,}".replace(",", " ") if type(value) is int else "не записано"
+
+    if "context_window" not in execution:
+        return "Контекст не записан."
+    return (f"Провайдер {redact(execution.get('provider') or 'не записан')} · "
+            f"модель {redact(execution.get('model') or 'не записана')} · "
+            f"режим {CONTEXT_MODES.get(execution.get('context_mode'), 'не записан')} · "
+            f"окно {tokens(execution.get('context_window'))} · резерв {tokens(execution.get('response_reserve'))} · "
+            f"источник лимита {CONTEXT_SOURCES.get(execution.get('context_source'), 'не записан')}")
+
+
+def diagnostics(turns, *, include_execution=False, offset=0):
+    for i, turn in enumerate(turns, offset + 1):
         prefix = f"Сообщение {i}, {PHASES[turn['phase']].lower()}"
+        version = execution_version(turn["meta"])
+        if include_execution:
+            prefix += f" · {version}"
         yield prefix, ""
+        if include_execution:
+            yield execution_details(turn["meta"]), ""
         for event in turn["events"]:
-            if event["kind"] not in LABELS:
+            kind = event["kind"]
+            if kind == "context" and include_execution:
+                data = {key: value for key, value in event["data"].items() if key != "profile"}
+                yield f"{event['time']} — Контекст", json.dumps(redact(data), ensure_ascii=False, indent=2)
+                continue
+            if kind not in LABELS:
                 continue
             data = dict(event["data"])
+            if execution := data.pop("execution", None):
+                if include_execution:
+                    current = execution_version(execution)
+                    change = f" · {version} → {current}" if current != version else f" · {current}"
+                    yield f"{event['time']} — Продолжение ответа{change}", ""
+                    yield execution_details(execution), ""
+                    version = current
             if "full_result" in data:
                 data["result"] = data.pop("full_result")
-            yield f"{event['time']} — {LABELS[event['kind']]}", json.dumps(redact(data), ensure_ascii=False, indent=2)
+            yield f"{event['time']} — {LABELS[kind]}", json.dumps(redact(data), ensure_ascii=False, indent=2)
 
 
 def content(thread):
@@ -70,7 +115,11 @@ def table_markdown(headers, rows):
 
 
 def markdown(thread, context, turns):
-    lines = [f"# {thread['title']}", *meta_lines(context, turns)]
+    legacy = max(0, sum(message["role"] == "user" for message in thread["messages"]) - len(turns))
+    versions = dict.fromkeys(execution_version(execution) for turn in turns for execution in executions(turn))
+    if legacy or not versions:
+        versions = {MISSING_VERSION: None, **versions}
+    lines = [f"# {thread['title']}", *meta_lines(context, turns), "Версия выполнения · " + ", ".join(versions)]
     for author, parts in content(thread):
         lines.append("## " + author)
         for part in parts:
@@ -92,9 +141,11 @@ def markdown(thread, context, turns):
     if thread.get("reason"):
         lines.append("**Состояние ответа** — " + redact(thread["reason"]))
     lines.append("## Журнал инструментов")
+    if legacy and turns:
+        lines.append(f"Ранние сообщения (до {legacy} включительно) · {MISSING_VERSION}")
     if not turns:
         lines.append("Для этого диалога доступны вызовы и результаты из переписки.")
-    for title, payload in diagnostics(turns):
+    for title, payload in diagnostics(turns, include_execution=True, offset=legacy):
         lines.append("### " + title)
         if payload:
             lines.append(fence(payload, "json"))

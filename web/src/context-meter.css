@@ -1,10 +1,10 @@
 .context-meter {
-  padding: 5px 12px 7px;
+  flex: 1;
+  min-width: 0;
   font-size: 0.79rem;
   font-variant-numeric: tabular-nums;
 }
 
-.context-meter:not(.composer .context-meter) { margin: 0 16px; }
 .context-meter summary {
   display: flex;
   flex-wrap: wrap;
@@ -15,6 +15,7 @@
 }
 .context-meter summary svg { width: 14px; height: 14px; }
 .context-meter summary:focus-visible { outline-offset: 3px; }
+.context-fallback { display: block; color: var(--muted); }
 .context-details {
   display: flex;
   flex-wrap: wrap;

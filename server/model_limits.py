@@ -3,7 +3,7 @@
 from http.client import HTTPException
 from threading import Lock
 from time import monotonic
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from .agent import completion_address, request_headers
 from .context_window import DEFAULT_CONTEXT_WINDOW, DEFAULT_RESPONSE_RESERVE, MAX_CONTEXT_WINDOW, context_profile
@@ -27,6 +27,12 @@ def window_mode(profile):
     if mode not in ("auto", "manual"):
         raise ValueError("Выберите автоматическое или ручное определение окна.")
     return mode
+
+
+def profile_diagnostics(profile):
+    # The hostname identifies the provider without retaining URL path, query or credentials.
+    return {"model": profile["model"], "provider": urlsplit(profile.get("url", "")).hostname,
+            "context_mode": window_mode(profile), "context_source": profile.get("context_source"), **context_profile(profile)}
 
 
 def metadata_window(data, model):

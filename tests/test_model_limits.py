@@ -4,12 +4,15 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.error import HTTPError
 from unittest.mock import Mock, patch
 
 from server.__main__ import Handler
 from server.context_window import ContextWindow
+from server.dialog_export import markdown
 from server.http import http, json_http
 from server.profiles import Profiles
+from server.workplace import Workplace
 
 
 class ModelLimitsTest(unittest.TestCase):
@@ -30,6 +33,36 @@ class ModelLimitsTest(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return server
 
+    def test_state_uses_worker_version_and_update_reserves_the_chat_and_write_lock(self):
+        app = self.serve(Handler)
+        with patch.dict("os.environ", {"ANALITIK_APP_VERSION": "1.0.5"}):
+            app.app = Workplace(self.profiles.path.parent / "test.sqlite")
+        app.profiles, app.secret, app.boot = self.profiles, "test-ui", "boot"
+        headers = {"X-Workspace": app.secret, "Origin": app.address}
+
+        def post(path):
+            try:
+                return json_http(app.address + "/api/" + path, headers=headers, payload={})
+            except HTTPError as error:
+                return error.code
+
+        with patch("server.__main__.databases", return_value={}):
+            self.assertEqual(post("state").get("app_version"), "1.0.5")
+            with patch.dict("os.environ", {"ANALITIK_APP_VERSION": ""}):
+                app.app = Workplace(self.profiles.path.parent / "test.sqlite")
+            self.assertEqual(post("state").get("app_version"), "сборка разработки")
+        with app.app.run_lock:
+            self.assertEqual(post("update/restart"), 409)
+            self.assertEqual(post("update/cancel"), {"ok": True})
+            self.assertTrue(app.app.run_lock.locked())
+        self.assertEqual(post("update/restart"), {"ok": True})
+        self.assertEqual(post("update/restart"), {"ok": True})
+        self.assertEqual(post("chat"), 409)
+        self.assertEqual(post("write/decision"), 409)
+        self.assertEqual(post("update/cancel"), {"ok": True})
+        self.assertEqual(post("update/cancel"), {"ok": True})
+        self.assertFalse(app.app.run_lock.locked())
+
     def test_window_through_settings_restart_and_chat_resume(self):
         hits = []
 
@@ -47,6 +80,7 @@ class ModelLimitsTest(unittest.TestCase):
         app = self.serve(Handler)
         app.profiles, app.secret, app.boot, app.checked_profile = self.profiles, "test-ui", "boot", None
         app.app = Mock(context={"repo": "local"}, run_lock=threading.Lock(), tool_limit=600, agent_prompt="")
+        app.app.app_version = "сборка разработки"
         app.app.session_status.return_value = {}
         app.app.answer.return_value = "done"
         app.app.thread.return_value = {}
@@ -75,6 +109,58 @@ class ModelLimitsTest(unittest.TestCase):
             with http(app.address + "/api/chat", headers=headers, body=json.dumps(turn).encode()) as response:
                 self.assertIn(b'"done"', response.read())
             self.assertEqual(app.app.answer.call_args.args[0]["profile"]["context_window"], 1048576)
+
+    def test_large_resolved_window_reaches_the_model_without_compacting_saved_history(self):
+        sent = []
+        model = "glm-5.3-flash"
+        history = "я" * 100_000
+
+        class Provider(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def respond(self, payload):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(payload).encode())
+
+            def do_GET(self):
+                self.respond({"data": [{"id": model, "context_length": 1_000_000}]})
+
+            def do_POST(self):
+                sent.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                self.respond({"choices": [{"message": {"role": "assistant", "content": "Проверено."}}],
+                              "usage": {"prompt_tokens": 90_000}})
+
+        provider = self.serve(Provider)
+        self.profiles.apply({**self.profile, "url": provider.address + "/v1", "model": model})
+        profiles = Profiles(self.profiles.path.parent) if self.profiles.path.exists() else self.profiles
+        app = Workplace(self.profiles.path.parent / "history.sqlite")
+        app.scope, app.context = "owner", {"repo": "fixture/project", "base": "Учебная", "index": "fixture",
+                                            "project": "fixture-main"}
+        turn = app.journal.begin(app.scope, "thread", "Длинный диалог",
+                                 {"question": "Вопрос", "display": {"role": "user", "content": []}},
+                                 {"messages": [{"role": "user", "content": history}], "pending": []}, {"model": model})
+        app.journal.status(turn, "interrupted")
+        with patch("server.workplace.MCP", side_effect=OSError("offline")), \
+                patch.object(app, "toolkit_connection", side_effect=OSError("offline")):
+            resolved = profiles.current()
+            self.assertEqual(app.answer({"thread": "thread", "profile": resolved, "resume": True},
+                                        lambda *_: None, threading.Event()), "done")
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["model"], model)
+        self.assertEqual(sent[0]["max_tokens"], 8192)
+        self.assertIn({"role": "user", "content": history}, sent[0]["messages"])
+        thread = app.thread("thread", profiles.public())
+        usage = thread["context_usage"]
+        self.assertGreater(usage["estimated"], 65_536)
+        self.assertLess(usage["estimated"], 1_000_000 - 8192)
+        self.assertEqual((usage["input"], usage["window"], usage["window_source"]), (90_000, 1_000_000, "provider"))
+        self.assertNotIn("compression", usage)
+        exported = markdown(thread, app.context, app.journal.turns(app.scope, "thread")).decode()
+        self.assertIn("окно 1 000 000", exported)
+        self.assertIn("источник лимита метаданные провайдера", exported)
 
     @patch("server.model_limits.json_http")
     def test_old_default_uses_selected_deployment_and_agent_budget(self, fetch):
@@ -123,7 +209,7 @@ class ModelLimitsTest(unittest.TestCase):
         official = {**self.profile, "url": "https://api.z.ai/api/paas/v4", "model": "glm-5.3-flash"}
         fetch.return_value = {"data": [{"id": official["model"], "object": "model"}]}
         result = self.profiles.resolve(official)
-        self.assertGreaterEqual(result["context_window"], 1_000_000)
+        self.assertEqual(result["context_window"], 1_000_000)
         self.assertEqual(result["context_source"], "catalog")
         fetch.return_value = {"data": [{"id": official["model"], "context_length": 32768}]}
         self.assertEqual(self.profiles.resolve(official, refresh=True)["context_window"], 32768)
@@ -138,3 +224,12 @@ class ModelLimitsTest(unittest.TestCase):
         result = self.profiles.resolve({**self.profile, "model": "vendor/glm"})
         self.assertEqual(result["context_window"], 4000000)
         self.assertEqual(fetch.call_args.args[0], "http://localhost:12345/v1/models/vendor%2Fglm")
+
+    @patch("server.model_limits.json_http")
+    def test_openrouter_uses_the_exact_selected_model_and_route_limit(self, fetch):
+        profile = {**self.profile, "url": "https://openrouter.ai/api/v1", "model": "z-ai/glm-5.3-flash"}
+        fetch.return_value = {"data": {"id": profile["model"], "context_length": 1_048_576,
+                                        "top_provider": {"context_length": 1_048_576}}}
+        result = self.profiles.resolve(profile)
+        self.assertEqual((result["context_window"], result["context_source"]), (1_048_576, "provider"))
+        self.assertEqual(fetch.call_args.args, ("https://openrouter.ai/api/v1/model/z-ai/glm-5.3-flash",))
