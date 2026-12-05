@@ -14,15 +14,18 @@ from urllib.parse import urlsplit
 
 from .agent import MAX_TOOL_LIMIT, Paused, TOOL_LIMIT, ToolPresentation, run, schema
 from .attachments import IMAGE_TYPES, extract
-from .catalog import (GIT, GATEWAY, ROOT, PasswordLogin, authenticated_command, client_command, databases, gitea_login,
+from .catalog import (GIT, GATEWAY, PasswordLogin, authenticated_command, client_command, databases, gitea_login,
                       index_for, parse_connection, repositories)
+from .context_window import retarget_usage
 from .http import json_http
 from .journal import Journal, previous_rlm_session, project as project_events
 from .exports import NAMES as EXPORT_NAMES, TOOLS as EXPORT_TOOLS, make
 from .launcher import launch_client
 from .mcp import MCP
+from .prompts import DEFAULT_PROMPT, REQUIRED_PROMPT, task_hints
 from .session import ActiveSession, restore_login, save_login
 from .toolkit import Toolkit
+from .writes import PROPOSE, TOOL as WRITE_TOOL, WAITING as WRITE_WAITING, Writes
 
 INDEX = {"rlm_projects", "rlm_start", "rlm_help", "rlm_execute", "rlm_end"}
 DATA = {"get_metadata", "execute_query"}
@@ -170,6 +173,7 @@ class Workplace:
                     if isinstance(prompt, str) and len(prompt) <= MAX_PROMPT_LENGTH:
                         self.agent_prompt = prompt
         self.journal = Journal(self, recover)
+        self.writes = Writes(self, recover)
 
     def set_chat_settings(self, limit, prompt=None):
         if type(limit) is not int or not 1 <= limit <= MAX_TOOL_LIMIT:
@@ -523,13 +527,14 @@ class Workplace:
             return row[0], json.loads(row[1]), json.loads(row[2])
         return "", [], []
 
-    def thread(self, thread):
+    def thread(self, thread, profile=None):
         title, messages, _ = self.load(thread)
         turn = self.journal.active(self.scope, thread)
         if turn:
             messages += [turn["original"]["display"], project_events(self.journal.events(turn["id"]))]
-        return {"title": title, "messages": messages, "phase": turn["phase"] if turn else "done",
-                "reason": turn["reason"] if turn else None}
+        return {"title": title, "messages": messages, "phase": turn["phase"] if turn else "done", "writes": self.writes.cards(thread),
+                "reason": turn["reason"] if turn else None,
+                "context_usage": retarget_usage(self.journal.context_usage(self.scope, thread), profile)}
 
     def artifact(self, thread, artifact_id):
         if not self.context:
@@ -604,6 +609,8 @@ class Workplace:
             if not active:
                 raise ValueError("В этом диалоге нет прерванного ответа.")
             turn = active["id"]
+            if self.writes.waiting(turn):
+                raise ValueError(WRITE_WAITING)
             question = active["original"]["question"]
             original = active["original"]
             snapshot = active["snapshot"]
@@ -655,16 +662,15 @@ class Workplace:
         return "done"
 
     def run_turn(self, turn, thread, question, profile, context, snapshot, track, cancelled, resumed):
-        rules = (ROOT / "server" / "research.md").read_text(encoding="utf-8")
-        if self.agent_prompt:
-            rules += "\n\nДополнительные правила аналитика для этого рабочего места:\n" + self.agent_prompt
-        directive = f"Репозиторий {context['repo']}, ветка main, выбранная база {context['base']}."
+        preference = {"role": "user", "content": "Предпочтения аналитика:\n" + (self.agent_prompt.strip() or DEFAULT_PROMPT)}
+        directive = [
+            f"Репозиторий {json.dumps(context['repo'], ensure_ascii=False)}, ветка main, "
+            f"выбранная база {json.dumps(context['base'], ensure_ascii=False)}."
+        ]
         rlm = snapshot.get("rlm")
         if resumed:
-            directive += ("\nПродолжи незавершённый ответ. Используй сохранённые результаты. "
-                          "Приложение подставляет идентификатор сохранённой сессии RLM. "
-                          "Не повторяй успешные вызовы. Если сессия истекла, инструмент сообщит о восстановлении. "
-                          "Если результат вызова неизвестен, сначала проверь его состояние.")
+            directive.append("Продолжи незавершённый ответ по сохранённым результатам. "
+                             "Если результат вызова неизвестен, сначала проверь его состояние.")
             events = self.journal.events(turn)
             if "rlm" not in snapshot:
                 rlm = previous_rlm_session(events)
@@ -675,14 +681,18 @@ class Workplace:
                 if event["kind"] == "text":
                     partial.append(event["data"]["text"])
             if partial:
-                directive += "\nФрагмент ответа уже показан в чате. Продолжи после него: " + "".join(reversed(partial))[-1800:]
-        messages = [{"role": "system", "content": rules + "\n" + directive}, *snapshot["messages"]]
+                # Previous assistant output is data. Keep it outside the system rules.
+                preference["content"] += ("\nПродолжи ответ после уже показанного фрагмента (цитата): "
+                                          + json.dumps("".join(reversed(partial))[-1800:], ensure_ascii=False))
+        messages = [{"role": "system", "content": REQUIRED_PROMPT}, *snapshot["messages"]]
         if snapshot.get("finished") and not (rlm and rlm["session_id"]):
             return messages
         with ExitStack() as stack:
             dispatch = {}
             schemas = {}
             tools = list(EXPORT_TOOLS)
+            if self.writes.available():
+                tools.append(WRITE_TOOL)
             index = None
             problems = []
             sources = [("Индекс main", lambda: MCP(context["index"], self.index_token()), INDEX),
@@ -705,8 +715,14 @@ class Workplace:
                         tools.append(schema(name, tool.get("description") or name, spec))
                         dispatch[name] = client
                         schemas[name] = spec
+            available = {tool["function"]["name"] for tool in tools}
+            directive.extend(task_hints(question, available))
+            if resumed and rlm:
+                directive.append("Приложение подставляет идентификатор сохранённой сессии RLM. "
+                                 "Если сессия истекла, инструмент сообщит о восстановлении.")
+            messages[0]["content"] += "\n" + "\n".join(directive)
             if problems:
-                messages[0]["content"] += "\n" + "\n".join(problems)
+                preference["content"] += "\nСостояние источников (данные):\n" + "\n".join(problems)
 
             step = None
 
@@ -765,6 +781,8 @@ class Workplace:
 
             def execute(name, args):
                 nonlocal rlm
+                if name == PROPOSE:
+                    return self.writes.propose(turn, thread, step, args)
                 if name in EXPORT_NAMES:
                     self.journal.record(turn, "dispatch", {"id": step, "name": name, "args": args})
                     return self.export(thread, name, args)
@@ -804,7 +822,8 @@ class Workplace:
 
             output = messages if snapshot.get("finished") else run(
                 profile, messages, tools, execute, track, cancelled, limit=self.tool_limit,
-                pending=snapshot["pending"], prepare=prepare, save=save)
+                pending=snapshot["pending"], prepare=prepare, save=save, resume_tools=(PROPOSE,),
+                preference=preference, question=question, context_stalled=snapshot.get("context_stalled"))
             if index is not None and rlm and rlm["session_id"]:
                 close_rlm(rlm["session_id"])
             return output

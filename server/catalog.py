@@ -250,7 +250,7 @@ def client_command(db, url, channel):
     epf = ROOT / "toolkit" / ("MCP_Toolkit.epf" if machine == 0x8664 else "MCP_Toolkit_x86.epf")
     if not epf.is_file():
         raise ValueError("Не найдена обработка " + epf.name)
-    opts = f"startup;mode=proxy;url={url};channel={channel};danger_auto_write=false;danger_auto_priv=false;danger_confirm=false"
+    opts = f"startup;mode=proxy;url={url};channel={channel};analitik_write_v1=1;danger_auto_write=false;danger_auto_priv=false;danger_confirm=false"
     return [str(exe), "ENTERPRISE", db["mode"], target, "/Execute", str(epf), "/C", opts]
 
 

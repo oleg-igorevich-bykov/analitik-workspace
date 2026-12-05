@@ -4,6 +4,10 @@ import {AssistantRuntimeProvider, ThreadPrimitive, MessagePrimitive, ComposerPri
   ActionBarPrimitive, useAuiState, useLocalRuntime} from "@assistant-ui/react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import {Icon, IconField} from "./icons.jsx";
+import {ContextMeter} from "./context-meter.jsx";
+import {WriteProposals} from "./write-proposals.jsx";
+import appIcon from "./assets/app.ico";
 import "./style.css";
 
 const token = document.querySelector('meta[name="workspace"]').content;
@@ -12,6 +16,7 @@ const toolLabels = {
   rlm_projects: "Список проектов в индексе", rlm_start: "Открытие индекса main", rlm_help: "Описание поиска",
   rlm_execute: "Поиск по коду и метаданным", rlm_end: "Закрытие сеанса индекса",
   get_metadata: "Чтение метаданных 1С", execute_query: "Чтение данных 1С",
+  propose_1c_change: "Предложение записи в 1С",
   create_word: "Создание документа Word", create_excel: "Создание книги Excel",
   create_chart: "Построение диаграммы", create_flowchart: "Построение блок-схемы", create_table: "Подготовка таблицы",
 };
@@ -34,7 +39,7 @@ async function api(path, data = {}) {
 
 const Text = ({text}) => <Markdown remarkPlugins={[remarkGfm]} skipHtml components={{
   a: ({children, href}) => /^https?:\/\//i.test(href || "")
-    ? <a href={href} target="_blank" rel="noreferrer">{children}</a> : <span>{children}</span>,
+    ? <a href={href} target="_blank" rel="noreferrer">{children}<Icon name="external" className="link-icon" /></a> : <span>{children}</span>,
 }}>{text}</Markdown>;
 
 function DataTable({headers: columns, rows, row_count}) {
@@ -85,11 +90,12 @@ function ArtifactCard({item}) {
     <div className="artifact-header"><div>
       <strong>{item.title}</strong>
       {item.filename && <span className="muted">{item.filename}</span>}
-    </div>{openLabel && <button type="button" onClick={open} disabled={opening}>{openLabel}</button>}</div>
+    </div>{openLabel && <button type="button" onClick={open} disabled={opening}>
+      <Icon name={opening ? "clock" : "external"} />{openLabel}</button>}</div>
     {error && <p className="bad" role="alert">{error}</p>}
     {item.format === "table" && <DataTable headers={item.headers} rows={item.rows} />}
     {item.format === "png" && <ArtifactImage id={item.artifact_id} title={item.title} />}
-    {item.format === "docx" && <details className="artifact-preview"><summary>Предпросмотр Word</summary>
+    {item.format === "docx" && <details className="artifact-preview"><summary><Icon name="file" />Предпросмотр Word</summary>
       {item.preview.map((block,i)=>{
         if (block.kind==="table") return <DataTable key={i} {...block} />;
         if (block.kind==="image") return <figure key={i}><ArtifactImage id={block.artifact_id} title={block.text||"Схема в документе"} />
@@ -98,7 +104,7 @@ function ArtifactCard({item}) {
         return <p key={i}>{block.text}</p>;
       })}
     </details>}
-    {item.format === "xlsx" && <details className="artifact-preview"><summary>Предпросмотр Excel</summary>
+    {item.format === "xlsx" && <details className="artifact-preview"><summary><Icon name="table" />Предпросмотр Excel</summary>
       {item.preview.map(sheet=><section key={sheet.name}>
         <h3>{sheet.name}</h3>
         {sheet.artifact_id ? <ArtifactImage id={sheet.artifact_id} title={sheet.name} /> : <DataTable {...sheet} />}
@@ -108,16 +114,34 @@ function ArtifactCard({item}) {
   </section>;
 }
 
-function Tool({toolName, args, result, isError, status}) {
+function Tool({toolName, toolCallId, args, result, isError, status}) {
+  const {thread} = useContext(ChatContext);
+  const [full,setFull] = useState(null);
+  const [loading,setLoading] = useState(false);
+  const [error,setError] = useState("");
+  async function openResult() {
+    setLoading(true);setError("");
+    try {setFull(await api("thread/result", {thread,id:toolCallId}));}
+    catch(e){setError(e.message);}
+    finally{setLoading(false);}
+  }
   if (toolName.startsWith("create_") && result?.artifact) return <ArtifactCard item={result.artifact} />;
   const finished = result !== undefined;
   return <details className="tool">
-    <summary><span className="tool-icon" aria-hidden="true">⚙</span>{toolLabels[toolName] || toolName}
-      <span className={isError ? "bad" : "tool-status"}>{isError ? "Ошибка" : finished ? "Готово" :
+    <summary><Icon name="settings" className="tool-icon" />{toolLabels[toolName] || toolName}
+      <span className={isError ? "bad" : "tool-status"}>
+        <Icon name={isError ? "alert" : finished ? "check" : status?.type === "running" ? "clock" : "stop"} />
+        {isError ? "Ошибка" : finished ? "Готово" :
         status?.type === "running" ? "Выполняется…" : "Остановлено"}</span>
+      <Icon name="chevron-down" className="disclosure-icon" />
     </summary>
     <div className="tool-body"><strong>{toolName}</strong><pre>{JSON.stringify(args, null, 2)}</pre>
-      {finished && <pre>{JSON.stringify(result, null, 2)}</pre>}</div>
+      {finished && <pre>{JSON.stringify(full ? full.result : result, null, 2)}</pre>}
+      {finished && toolCallId && !full && <button type="button" disabled={loading} onClick={openResult}>
+        <Icon name="file" />{loading ? "Открываю…" : "Полный результат из журнала"}
+      </button>}
+      {error && <p className="bad" role="alert">{error}</p>}
+    </div>
   </details>;
 }
 
@@ -126,7 +150,7 @@ function UserMessage() {
   const id = useAuiState(s=>s.message.id);
   return <MessagePrimitive.Root className="message user"><MessagePrimitive.Parts components={{Text}} />
     {posted[id]?.length > 0 && <ul className="file-chips" aria-label="Вложения">
-      {posted[id].map(file=><li key={file.id}>{file.name}</li>)}
+      {posted[id].map(file=><li key={file.id}><Icon name="paperclip" />{file.name}</li>)}
     </ul>}
   </MessagePrimitive.Root>;
 }
@@ -135,11 +159,13 @@ function AssistantMessage() {
   return <MessagePrimitive.Root className="message assistant">
     <MessagePrimitive.Parts components={{Text, tools: {Fallback: Tool}}} />
     <MessagePrimitive.Error><span className="bad">Ответ прерван. Подробности приведены в сообщении.</span></MessagePrimitive.Error>
-    <ActionBarPrimitive.Root className="message-actions"><ActionBarPrimitive.Copy>Копировать</ActionBarPrimitive.Copy></ActionBarPrimitive.Root>
+    <ActionBarPrimitive.Root className="message-actions"><ActionBarPrimitive.Copy>
+      <Icon name="copy" />Копировать</ActionBarPrimitive.Copy></ActionBarPrimitive.Root>
   </MessagePrimitive.Root>;
 }
 
-function Chat({thread, initial, onDone, onRunning, onReconnect, locked, conversationRef, modelOpen}) {
+function Chat({thread, initial, onDone, onRunning, onReconnect, locked, conversationRef, modelOpen,
+               usage, profile, onUsage}) {
   const [draft,setDraft] = useState([]);
   const [posted,setPosted] = useState({});
   const [uploading,setUploading] = useState(false);
@@ -178,7 +204,10 @@ function Chat({thread, initial, onDone, onRunning, onReconnect, locked, conversa
             pending = pending.slice(boundary + 2);
             if (!entry.startsWith("data: ")) continue;
             const event = JSON.parse(entry.slice(6));
-            if (event.kind === "text") {
+            if (event.kind === "context") {
+              onUsage(thread, event);
+              continue;
+            } else if (event.kind === "text") {
               const last = content.at(-1);
               if (last?.type === "text") content[content.length - 1] = {...last, text: last.text + event.text};
               else content.push({type:"text", text:event.text});
@@ -210,7 +239,7 @@ function Chat({thread, initial, onDone, onRunning, onReconnect, locked, conversa
         onRunning(false);
       }
     },
-  }), [thread, onDone, onRunning, onReconnect]);
+  }), [thread, onDone, onRunning, onReconnect, onUsage]);
   const runtime = useLocalRuntime(adapter, {initialMessages:initial});
   const canAttach = () => !locked && !modelOpen && !uploadingRef.current && !runtime.thread.getState().isRunning;
   async function attachFiles(files) {
@@ -286,15 +315,16 @@ function Chat({thread, initial, onDone, onRunning, onReconnect, locked, conversa
     <ThreadPrimitive.Root className="thread">
       {dragging && canAttach() && <div className="drop-hint" role="status">Отпустите файлы, чтобы прикрепить их к сообщению</div>}
       <ThreadPrimitive.Viewport className="viewport">
-        <ThreadPrimitive.Empty><div className="welcome"><div className="mark">1С</div>
+        <ThreadPrimitive.Empty><div className="welcome"><img className="mark" src={appIcon} alt="" />
           <h1>Чем помочь с 1С?</h1><p>Спросите о коде, метаданных или записях выбранной базы.</p>
         </div></ThreadPrimitive.Empty>
         <ThreadPrimitive.Messages components={{UserMessage, AssistantMessage}} />
       </ThreadPrimitive.Viewport>
+      {locked && <ContextMeter usage={usage} profile={profile} />}
       {!locked && <ComposerPrimitive.Root className="composer">
         {draft.length > 0 && <ul className="file-chips" aria-label="Файлы в черновике">
-          {draft.map(file=><li key={file.id}>{file.name}<button type="button" aria-label={"Убрать "+file.name}
-            onClick={()=>updateDraft(draftRef.current.filter(x=>x.id!==file.id))}>×</button></li>)}
+          {draft.map(file=><li key={file.id}><Icon name="paperclip" />{file.name}<button type="button" aria-label={"Убрать "+file.name}
+            onClick={()=>updateDraft(draftRef.current.filter(x=>x.id!==file.id))}><Icon name="x" /></button></li>)}
         </ul>}
         {uploadError && <p className="bad" role="alert">{uploadError}</p>}
         <div className="composer-row">
@@ -305,18 +335,21 @@ function Chat({thread, initial, onDone, onRunning, onReconnect, locked, conversa
               attachFiles(files);
             }} />
           <ThreadPrimitive.If running={false}><button type="button" className="attach-button" disabled={uploading}
-            onClick={()=>fileInput.current.click()}>{uploading ? "Добавляю…" : "Прикрепить"}</button></ThreadPrimitive.If>
-          <ComposerPrimitive.Input placeholder="Сообщение аналитику" rows={1} disabled={uploading}
-            addAttachmentOnPaste={false} aria-label="Сообщение аналитику" />
-          <ThreadPrimitive.If running><button type="button" onClick={stop}>Стоп</button></ThreadPrimitive.If>
-          <ThreadPrimitive.If running={false}><ComposerPrimitive.Send disabled={uploading}>Отправить</ComposerPrimitive.Send></ThreadPrimitive.If>
+            onClick={()=>fileInput.current.click()}><Icon name={uploading ? "clock" : "paperclip"} />{uploading ? "Добавляю…" : "Прикрепить"}</button></ThreadPrimitive.If>
+          <IconField name="edit"><ComposerPrimitive.Input placeholder="Сообщение аналитику" rows={1} disabled={uploading}
+            addAttachmentOnPaste={false} aria-label="Сообщение аналитику" /></IconField>
+          <ThreadPrimitive.If running><button type="button" onClick={stop}><Icon name="stop" />Стоп</button></ThreadPrimitive.If>
+          <ThreadPrimitive.If running={false}><ComposerPrimitive.Send disabled={uploading}>
+            <Icon name="send" />Отправить</ComposerPrimitive.Send></ThreadPrimitive.If>
         </div>
+        <ContextMeter usage={usage} profile={profile} />
       </ComposerPrimitive.Root>}
     </ThreadPrimitive.Root>
   </AssistantRuntimeProvider></ChatContext.Provider>;
 }
 
-function ModelSettings({presets, profile, known, save, close, chatSettings, maxToolLimit, maxPromptLength, onChatSettings}) {
+function ModelSettings({presets, profile, known, save, close, chatSettings, maxToolLimit, maxPromptLength,
+                        defaultPrompt, onChatSettings}) {
   const [form, setForm] = useState(profile ? {...profile,key:""} : {...presets.custom, preset:"custom", key:""});
   const [tested, setTested] = useState(Boolean(profile));
   const [busy, setBusy] = useState(false);
@@ -340,6 +373,7 @@ function ModelSettings({presets, profile, known, save, close, chatSettings, maxT
     try {
       const result = await api("chat/settings", {tool_limit:Number(limit), agent_prompt:prompt});
       onChatSettings(result);
+      setPrompt(result.agent_prompt);
       setChatFeedback({text:"Настройки чата сохранены.",error:false});
     } catch(e) {
       setChatFeedback({text:e.message,error:true});
@@ -350,19 +384,33 @@ function ModelSettings({presets, profile, known, save, close, chatSettings, maxT
   return <div className="shade"><section className="panel" role="dialog" aria-modal="true" aria-labelledby="model-title">
     <h2 id="model-title">Настройки модели</h2>
     <fieldset disabled={busy}>
-      <label>Провайдер<select value={form.preset} onChange={e => {
+      <label>Провайдер<IconField name="layers"><select value={form.preset} onChange={e => {
         const preset = e.target.value;
         setTested(false); setError(""); setForm({...presets[preset], ...known[preset], preset, key:""});
-      }}>{Object.entries(presets).map(([id,p]) => <option key={id} value={id}>{p.name}</option>)}</select></label>
-      <label>Базовый URL<input value={form.url} onChange={e=>change("url",e.target.value)} /></label>
-      <label>Имя модели<input value={form.model} onChange={e=>change("model",e.target.value)} /></label>
-      <label>API-ключ<input type="password" value={form.key} placeholder={hasSavedKey?"Используется сохранённый ключ":""}
-        onChange={e=>change("key",e.target.value)} /></label>
+      }}>{Object.entries(presets).map(([id,p]) => <option key={id} value={id}>{p.name}</option>)}</select></IconField></label>
+      <label>Базовый URL<IconField name="link"><input value={form.url} onChange={e=>change("url",e.target.value)} /></IconField></label>
+      <label>Имя модели<IconField name="chip"><input value={form.model} onChange={e=>change("model",e.target.value)} /></IconField></label>
+      <label>Окно контекста, токенов<IconField name="layers">
+        <input type="number" min="256" max="2000000" value={form.context_window}
+          onChange={e=>change("context_window", Number(e.target.value))} />
+      </IconField></label>
+      <label>Резерв на ответ, токенов<IconField name="gauge">
+        <input type="number" min="1" max={form.context_window - 1} value={form.response_reserve}
+          onChange={e=>change("response_reserve", Number(e.target.value))} />
+      </IconField></label>
+      <label>Подсчёт токенов<IconField name="gauge"><select value={form.tokenizer}
+        onChange={e=>change("tokenizer", e.target.value)}>
+        <option value="estimate">Оценка приложения</option>
+        <option value="vllm">Токенизатор vLLM</option>
+      </select></IconField></label>
+      <label>API-ключ<IconField name="key"><input type="password" value={form.key} placeholder={hasSavedKey?"Используется сохранённый ключ":""}
+        onChange={e=>change("key",e.target.value)} /></IconField></label>
     </fieldset>
     {error && <p role="alert" className="bad">{error}</p>}
     {tested && <p role="status" className="good">Модель вызвала инструмент и использовала результат.</p>}
-    <div className="buttons"><button onClick={close} disabled={busy}>Закрыть</button>
-      <button onClick={verify} disabled={busy || !form.url || !form.model}>{busy ? "Проверяю…" : "Проверить модель"}</button>
+    <div className="buttons"><button onClick={close} disabled={busy}><Icon name="x" />Закрыть</button>
+      <button onClick={verify} disabled={busy || !form.url || !form.model}>
+        <Icon name={busy ? "clock" : "check"} />{busy ? "Проверяю…" : "Проверить модель"}</button>
       <button className="primary" disabled={!tested || busy} onClick={async ()=>{
         setBusy(true);setError("");
         try {
@@ -371,18 +419,19 @@ function ModelSettings({presets, profile, known, save, close, chatSettings, maxT
           save(selection, result.model_profiles);
         } catch(e) {setError(e.message);}
         finally {setBusy(false);}
-      }}>Применить</button></div>
+      }}><Icon name="check" />Применить</button></div>
     <form className="chat-settings" onSubmit={saveChat}>
       <label>Лимит вызовов за ответ
-        <input type="number" min="1" max={maxToolLimit} step="1" value={limit}
-          onChange={e=>{setLimit(e.target.value);setChatFeedback(null);}} required disabled={busy} />
+        <IconField name="gauge"><input type="number" min="1" max={maxToolLimit} step="1" value={limit}
+          onChange={e=>{setLimit(e.target.value);setChatFeedback(null);}} required disabled={busy} /></IconField>
       </label>
-      <label className="agent-prompt">Дополнительный промпт агента
-        <textarea rows={3} maxLength={maxPromptLength} value={prompt} disabled={busy}
-          onChange={e=>{setPrompt(e.target.value);setChatFeedback(null);}} />
+      <label className="agent-prompt">Личный промпт аналитика
+        <IconField name="edit"><textarea rows={4} maxLength={maxPromptLength} value={prompt}
+          placeholder={defaultPrompt} disabled={busy}
+          onChange={e=>{setPrompt(e.target.value);setChatFeedback(null);}} /></IconField>
       </label>
       <button disabled={busy || (Number(limit)===chatSettings.tool_limit && prompt===chatSettings.agent_prompt)}>
-        Сохранить настройки чата
+        <Icon name="save" />Сохранить настройки чата
       </button>
       {chatFeedback && <p role={chatFeedback.error?"alert":"status"} className={chatFeedback.error?"bad":"good"}>
         {chatFeedback.text}
@@ -423,53 +472,56 @@ function Login({state, account, setAccount, onOpen, onQuit, onForget, saved, bas
     finally {update("password",""); update("otp","");setBasePassword("");setBusy("");}
   }
   return <main className="entry"><section className="panel">
-    <div className="mark">1С</div><h1>Рабочее место аналитика</h1>
+    <img className="mark" src={appIcon} alt="" /><h1>Рабочее место аналитика</h1>
     {account ? <div className="identity"><span>{account.user} · Gitea</span>
-      <button disabled={Boolean(busy)} onClick={()=>action("logout")}>Выйти</button></div> :
+      <button disabled={Boolean(busy)} onClick={()=>action("logout")}><Icon name="logout" />Выйти</button></div> :
       <form onSubmit={e=>{e.preventDefault();action("password");}}>
         <fieldset disabled={Boolean(busy) || saved.status==="checking"}>
-          <label>Адрес Gitea<input value={form.git} onChange={e=>update("git",e.target.value)} required /></label>
-          {form.git.replace(/\/$/,"") !== state.git && <label>Адрес MCP-шлюза<input value={form.gateway} onChange={e=>update("gateway",e.target.value)} /></label>}
-          <div className="two"><label>Логин<input autoComplete="username" value={form.username} onChange={e=>update("username",e.target.value)} required /></label>
-            <label>Пароль<input type="password" autoComplete="current-password" value={form.password} onChange={e=>update("password",e.target.value)} required /></label></div>
-          <details className="otp"><summary>Код двухфакторной авторизации</summary>
-            <input aria-label="Одноразовый код" autoComplete="one-time-code" value={form.otp} onChange={e=>update("otp",e.target.value)} /></details>
-          <div className="buttons"><button type="button" onClick={()=>action("oauth")}>Войти через браузер</button><button className="primary">Войти</button></div>
+          <label>Адрес Gitea<IconField name="link"><input value={form.git} onChange={e=>update("git",e.target.value)} required /></IconField></label>
+          {form.git.replace(/\/$/,"") !== state.git && <label>Адрес MCP-шлюза<IconField name="link">
+            <input value={form.gateway} onChange={e=>update("gateway",e.target.value)} /></IconField></label>}
+          <div className="two"><label>Логин<IconField name="user"><input autoComplete="username" value={form.username} onChange={e=>update("username",e.target.value)} required /></IconField></label>
+            <label>Пароль<IconField name="lock"><input type="password" autoComplete="current-password" value={form.password} onChange={e=>update("password",e.target.value)} required /></IconField></label></div>
+          <details className="otp"><summary><Icon name="key" />Код двухфакторной авторизации</summary>
+            <IconField name="key"><input aria-label="Одноразовый код" autoComplete="one-time-code" value={form.otp} onChange={e=>update("otp",e.target.value)} /></IconField></details>
+          <div className="buttons"><button type="button" onClick={()=>action("oauth")}><Icon name="browser" />Войти через браузер</button>
+            <button className="primary"><Icon name="login" />Войти</button></div>
         </fieldset>
       </form>}
     <form onSubmit={e=>{e.preventDefault();action("connect");}}>
       <fieldset disabled={!account || Boolean(busy)}>
-        <label>Проект Gitea<select value={repo} onChange={e=>setRepo(e.target.value)} required>
-          <option value="">Выберите проект</option>{account?.projects.map(p=><option key={p}>{p}</option>)}</select></label>
-        <label>Путь к базе 1С<input placeholder={'File="D:\\Bases\\Demo"; или Srvr="srv";Ref="erp";'}
-          value={connection} onChange={e=>{setConnection(e.target.value);setBaseName("");setBasePassword("");}} required /></label>
-        {!!state.bases.length && <label>Базы из списка запуска<select value={baseName} onChange={e=>{
+        <label>Проект Gitea<IconField name="branch"><select value={repo} onChange={e=>setRepo(e.target.value)} required>
+          <option value="">Выберите проект</option>{account?.projects.map(p=><option key={p}>{p}</option>)}</select></IconField></label>
+        <label>Путь к базе 1С<IconField name="database"><input placeholder={'File="D:\\Bases\\Demo"; или Srvr="srv";Ref="erp";'}
+          value={connection} onChange={e=>{setConnection(e.target.value);setBaseName("");setBasePassword("");}} required /></IconField></label>
+        {!!state.bases.length && <label>Базы из списка запуска<IconField name="database"><select value={baseName} onChange={e=>{
           setBaseName(e.target.value);
           setConnection(state.bases.find(b=>b.name===e.target.value)?.connection || "");
           setBaseUser("");
           setBasePassword("");
-        }}><option value="">Подставить путь из списка</option>{state.bases.map(b=><option key={b.name}>{b.name}</option>)}</select></label>}
-        <div className="two"><label>Логин 1С<input autoComplete="off" value={baseUser} onChange={e=>setBaseUser(e.target.value)} /></label>
-          <label>Пароль 1С<input type="password" autoComplete="off" value={basePassword} onChange={e=>setBasePassword(e.target.value)} /></label></div>
+        }}><option value="">Подставить путь из списка</option>{state.bases.map(b=><option key={b.name}>{b.name}</option>)}</select></IconField></label>}
+        <div className="two"><label>Логин 1С<IconField name="user"><input autoComplete="off" value={baseUser} onChange={e=>setBaseUser(e.target.value)} /></IconField></label>
+          <label>Пароль 1С<IconField name="lock"><input type="password" autoComplete="off" value={basePassword} onChange={e=>setBasePassword(e.target.value)} /></IconField></label></div>
         {account?.saved_1c > 0 && <label className="remember-check"><input type="checkbox" checked={useSaved}
-          onChange={e=>setUseSaved(e.target.checked)} /> Использовать сохранённый вход 1С, если он есть для этой базы</label>}
+          onChange={e=>setUseSaved(e.target.checked)} /> <span><Icon name="key" />Использовать сохранённый вход 1С, если он есть для этой базы</span></label>}
         <p className="muted credential-hint">Чтобы войти через Windows, оставьте поля 1С пустыми и снимите флажок сохранённого входа, если он показан.</p>
-        <button className="primary open" disabled={!repo || !connection || (basePassword && !baseUser.trim())}>Открыть чат</button>
+        <button className="primary open" disabled={!repo || !connection || (basePassword && !baseUser.trim())}><Icon name="chat" />Открыть чат</button>
       </fieldset>
     </form>
     {(baseStartupMessage || busy) && <p role="status" className="muted">
       {baseStartupMessage || (busy === "connect" ? "Проверяю индекс main…" : "Проверяю вход в Gitea…")}</p>}
     {(baseStartupMessage || (account && error)) && <button type="button" onClick={()=>
-      api("base/show").catch(e=>setError(e.message))}>Открыть 1С</button>}
+      api("base/show").catch(e=>setError(e.message))}><Icon name="external" />Открыть 1С</button>}
     {account?.projects.length === 0 && <p>Нет доступных репозиториев.</p>}
     {saved.status==="checking" && <p role="status">Восстанавливаю сохранённый вход в Gitea…</p>}
     {saved.status==="expired" && <p role="status">Требуется повторный вход в Gitea.</p>}
-    {saved.status==="offline" && <p role="status">Gitea недоступна. <button type="button" onClick={saved.retry}>Повторить вход</button></p>}
+    {saved.status==="offline" && <p role="status">Gitea недоступна. <button type="button" onClick={saved.retry}>
+      <Icon name="refresh" />Повторить вход</button></p>}
     {error && <p role="alert" className="bad">{error}</p>}
     <div className="login-actions">
-      <button type="button" onClick={onQuit}>Завершить работу</button>
+      <button type="button" onClick={onQuit}><Icon name="power" />Завершить работу</button>
       {saved.remembered && <button type="button" disabled={Boolean(busy) || saved.status==="checking"} onClick={onForget}>
-        Забыть учётные данные</button>}
+        <Icon name="key" />Забыть учётные данные</button>}
     </div>
   </section></main>;
 }
@@ -479,9 +531,11 @@ function App() {
   const [profile,setProfile] = useState(null), [modelOpen,setModelOpen] = useState(false), [running,setRunning] = useState(false);
   const [modelProfiles,setModelProfiles] = useState({});
   const [chatSettings,setChatSettings] = useState(null);
+  const [contextUsage,setContextUsage] = useState(null);
   const [threads,setThreads] = useState([]), [thread,setThread] = useState(crypto.randomUUID()), [initial,setInitial] = useState([]);
   const [error,setError] = useState("");
   const [phase,setPhase] = useState("done"), [reason,setReason] = useState("");
+  const [writes,setWrites] = useState([]), [writeBusy,setWriteBusy] = useState(null);
   const [revision,setRevision] = useState(0), [resumeBusy,setResumeBusy] = useState(false);
   const [offline,setOffline] = useState(false), [baseStatus,setBaseStatus] = useState("idle");
   const [baseStartSlow,setBaseStartSlow] = useState(false);
@@ -494,16 +548,24 @@ function App() {
   const scopeKey = useRef("");
   const conversationRef = useRef(null);
   const choose = React.useCallback(id=>{
+    if (selected.current !== id) setContextUsage(null);
     selected.current=id;setThread(id);
     if (scopeKey.current) sessionStorage.setItem(scopeKey.current,id);
   },[]);
   const load = React.useCallback(async (id, rebuild = true)=>{
     const detail = await api("thread",{thread:id});
     if (selected.current !== id) return;
-    setPhase(detail.phase);setReason(detail.reason||"");
+    setPhase(detail.phase);setReason(detail.reason||"");setWrites(detail.writes || []);
+    setContextUsage(detail.context_usage);
     if (rebuild) {setInitial(detail.messages);setRevision(n=>n+1);}
   },[]);
   const refresh = React.useCallback(()=>api("threads").then(setThreads).catch(e=>setError(e.message)),[]);
+  const updateUsage = React.useCallback((id, usage)=>{
+    if (selected.current === id) setContextUsage(previous => ({
+      ...usage,
+      compression: usage.compression ?? (previous?.profile === usage.profile ? previous.compression : undefined),
+    }));
+  },[]);
   const terminal = React.useCallback(id=>{
     refresh();
     load(id,false).catch(()=>{connectionLost.current=true;setOffline(true);});
@@ -515,7 +577,7 @@ function App() {
   const openContext = React.useCallback((next, user, restore=false)=>{
     scopeKey.current=JSON.stringify([location.origin,user,next.repo,next.base,next.branch]);
     const id=(restore && sessionStorage.getItem(scopeKey.current)) || crypto.randomUUID();
-    setInitial([]);setPhase("done");setReason("");setContext(next);choose(id);
+    setInitial([]);setPhase("done");setReason("");setWrites([]);setContext(next);choose(id);
     refresh();
     if (restore) load(id).catch(e=>setError(e.message));
   },[choose,load,refresh]);
@@ -572,7 +634,20 @@ function App() {
     },1300);
     return ()=>{active=false;clearInterval(timer);};
   },[state,context,load,refresh,reconnect,closed,phase,running,resumeBusy,openContext,profile]);
-  const reset = () => {setInitial([]);setPhase("done");setReason("");setExportOpen(false);choose(crypto.randomUUID());};
+  const reset = () => {setInitial([]);setPhase("done");setReason("");setWrites([]);setExportOpen(false);choose(crypto.randomUUID());};
+  async function decideWrite(id, action) {
+    const current = selected.current;
+    setWriteBusy({id, action});setError("");
+    try {
+      await api("write/decision", {thread:current, id, decision:action});
+      await load(current, false);
+    } catch (e) {
+      if (e instanceof TypeError) reconnect();
+      else setError(e.message);
+    } finally {
+      setWriteBusy(null);
+    }
+  }
   async function resume() {
     setResumeBusy(true);setError("");
     const current = selected.current;
@@ -590,7 +665,11 @@ function App() {
         while ((boundary=pending.indexOf("\n\n"))!==-1) {
           const entry=pending.slice(0,boundary);
           pending=pending.slice(boundary+2);
-          if (entry.startsWith("data: ")) notifyDesktop(JSON.parse(entry.slice(6)));
+          if (entry.startsWith("data: ")) {
+            const event=JSON.parse(entry.slice(6));
+            if (event.kind==="context") updateUsage(current,event);
+            else notifyDesktop(event);
+          }
         }
       }
       await load(current);
@@ -630,8 +709,9 @@ function App() {
     try {automatic.current=true;await api("session/restore");setSignInStatus("checking");}
     catch(e){setError(e.message);}
   }
-  const busy = running || resumeBusy;
+  const busy = running || resumeBusy || Boolean(writeBusy);
   const paused = ["paused","interrupted","stopped"].includes(phase);
+  const awaitingWrite = writes.some(item => item.status === "pending" || item.status === "applying");
   const baseStarting = baseStatus === "connecting" || baseStatus === "recovering";
   const baseStartupMessage = baseStarting && (baseStartSlow
     ? "1С всё ещё запускается. Откройте окно 1С, если нужно подтвердить вход или открытие Toolkit."
@@ -644,53 +724,61 @@ function App() {
       saved={{remembered,identity:savedIdentity,status:signInStatus,retry:retrySignIn}} onOpen={next=>{
       setError("");openContext(next,account?.user);if (!profile) setModelOpen(true);
     }} /> : <div className="workspace">
-      <aside><div className="brand"><span className="mark small">1С</span>Аналитик</div>
-        <button className="new" disabled={busy || offline} onClick={reset}>＋ Новый чат</button>
+      <aside><div className="brand"><img className="mark small" src={appIcon} alt="" />Аналитик</div>
+        <button className="new" disabled={busy || offline} onClick={reset}><Icon name="plus" />Новый чат</button>
         <nav aria-label="История чатов">{threads.map(x=><button key={x.id} disabled={busy || offline}
           aria-current={x.id === thread ? "page" : undefined} onClick={async ()=>{
             try {
               const detail = await api("thread",{thread:x.id});
-              setInitial(detail.messages);setPhase(detail.phase);setReason(detail.reason||"");
-              setExportOpen(false);choose(x.id);setRevision(n=>n+1);
+              setInitial(detail.messages);setPhase(detail.phase);setReason(detail.reason||"");setWrites(detail.writes || []);
+              setExportOpen(false);choose(x.id);setContextUsage(detail.context_usage);setRevision(n=>n+1);
             }
             catch(e){setError(e.message);}
-          }}>{x.title}</button>)}</nav>
+          }}><Icon name="chat" />{x.title}</button>)}</nav>
         <button className="change" disabled={busy || offline} onClick={async()=>{
           try {await api("disconnect");setContext(null);setThreads([]);reset();}
           catch(e){setError(e.message);}
-        }}>Сменить проект или базу</button>
-        {remembered && <button className="change" disabled={busy || offline} onClick={forget}>Забыть учётные данные</button>}
-        <button className="change" disabled={busy || offline} onClick={quit}>Завершить работу</button>
+        }}><Icon name="swap" />Сменить проект или базу</button>
+        {remembered && <button className="change" disabled={busy || offline} onClick={forget}><Icon name="key" />Забыть учётные данные</button>}
+        <button className="change" disabled={busy || offline} onClick={quit}><Icon name="power" />Завершить работу</button>
       </aside>
       <main className="conversation" ref={conversationRef}>
         <header><div><strong>{context.repo} <small>main</small></strong><span>{context.base}</span></div>
           <div className="header-actions">
             <button disabled={offline || exportBusy || (!busy && !threads.some(entry=>entry.id===thread))} aria-expanded={exportOpen}
-              onClick={()=>setExportOpen(!exportOpen)}>{exportBusy?"Готовлю файл…":"Сохранить диалог"}</button>
-            {exportOpen && <div className="export-menu"><button onClick={()=>save("md")}>Markdown</button>
-              <button onClick={()=>save("pdf")}>PDF</button></div>}
-            <button disabled={busy} onClick={()=>setModelOpen(true)}>{profile ? profile.model : "Выбрать модель"}</button>
+              onClick={()=>setExportOpen(!exportOpen)}><Icon name={exportBusy ? "clock" : "download"} />{exportBusy?"Готовлю файл…":"Сохранить диалог"}</button>
+            {exportOpen && <div className="export-menu"><button onClick={()=>save("md")}><Icon name="file" />Markdown</button>
+              <button onClick={()=>save("pdf")}><Icon name="file" />PDF</button></div>}
+            <button disabled={busy} onClick={()=>setModelOpen(true)}><Icon name="chip" />{profile ? profile.model : "Выбрать модель"}</button>
           </div></header>
         {offline && <p className="chat-status" role="status">Восстанавливаю связь с сервером. Переписка сохранена.</p>}
         {baseStarting && <p className="chat-status" role="status">{baseStartupMessage}</p>}
         {(baseStarting || baseStatus==="attention") && <div className="chat-status">
           {baseStatus==="attention" && <span>Проверьте вход или открытие Toolkit в 1С.</span>}
-          <button onClick={()=>api("base/show").catch(e=>setError(e.message))}>Открыть 1С</button></div>}
+          <button onClick={()=>api("base/show").catch(e=>setError(e.message))}><Icon name="external" />Открыть 1С</button></div>}
         {error && <p role="alert" className="page-error bad">{error}</p>}
         {profile ? <Chat key={thread+":"+revision} thread={thread} initial={initial} onDone={terminal}
           onReconnect={reconnect} onRunning={setRunning} conversationRef={conversationRef} modelOpen={modelOpen}
-          locked={offline || paused || resumeBusy || baseStarting || (phase==="running" && !running)} /> :
-          <div className="welcome"><h1>Выберите модель</h1><button className="primary" onClick={()=>setModelOpen(true)}>Настроить инференс</button></div>}
+          profile={profile} usage={contextUsage} onUsage={updateUsage}
+          locked={offline || paused || resumeBusy || Boolean(writeBusy) || baseStarting || (phase==="running" && !running)} /> :
+          <div className="welcome"><h1>Выберите модель</h1><button className="primary" onClick={()=>setModelOpen(true)}>
+            <Icon name="settings" />Настроить инференс</button></div>}
+        <WriteProposals items={writes} onDecision={decideWrite} busy={writeBusy}
+          disabled={busy || offline || phase === "running"} ready={baseStatus === "ready"} />
         {(paused || resumeBusy) && <div className="chat-status resume">
           <span>{resumeBusy ? "Продолжаю с сохранённого шага…" : reason}</span>
-          {resumeBusy ? <button onClick={()=>api("stop").catch(e=>setError(e.message))}>Стоп</button> :
-            <button className="primary" disabled={offline || !profile || running || baseStarting} onClick={resume}>Продолжить</button>}
+          {resumeBusy ? <button onClick={()=>api("stop").catch(e=>setError(e.message))}><Icon name="stop" />Стоп</button> :
+            !awaitingWrite && <button className="primary" disabled={offline || !profile || busy || baseStarting} onClick={resume}>
+              <Icon name="arrow-right" />Продолжить</button>}
         </div>}
       </main></div>}
     {modelOpen && <ModelSettings presets={state.presets} profile={profile} known={modelProfiles}
       chatSettings={chatSettings} maxToolLimit={state.max_tool_limit} maxPromptLength={state.max_prompt_length}
-      onChatSettings={setChatSettings}
-      save={(next,known)=>{setProfile(next);setModelProfiles(known||{});setModelOpen(false);}} close={()=>setModelOpen(false)} />}
+      defaultPrompt={state.default_agent_prompt} onChatSettings={setChatSettings}
+      save={(next,known)=>{
+        setProfile(next);setModelProfiles(known||{});setModelOpen(false);
+        if (context) load(selected.current,false).catch(e=>setError(e.message));
+      }} close={()=>setModelOpen(false)} />}
   </>;
 }
 

@@ -31,6 +31,8 @@ TOOLS = [{"name": name, "description": desc,
          for name, desc in (("get_metadata", "Структура, реквизиты, регистры и расширения выбранной базы 1С."),
                             ("execute_query", "Чтение данных запросом 1С. Передавай значения условий в params."))]
 
+CHANGE_COMMANDS = {"preview_change", "apply_change", "inspect_change"}
+
 
 class Toolkit:
     def __init__(self):
@@ -41,6 +43,7 @@ class Toolkit:
         self.lock = threading.Lock()
         self.connected = threading.Event()
         self.last_poll = 0
+        self.write_supported = False
         self.closed = threading.Event()
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.workplace = self
@@ -51,8 +54,9 @@ class Toolkit:
         self.closed.set()
         with self.lock:
             for entry in self.pending.values():
-                entry["reply"] = {"success": False, "error": "Подключение к базе закрыто."}
-                entry["done"].set()
+                if not entry["done"].is_set():
+                    entry["reply"] = {"success": False, "error": "Подключение к базе закрыто."}
+                    entry["done"].set()
         self.server.shutdown()
         self.server.server_close()
 
@@ -63,12 +67,20 @@ class Toolkit:
         if tool == "execute_query" and not (isinstance(args.get("query"), str) and args["query"].strip()):
             raise ValueError("Пустой текст запроса.")
         args["limit"] = max(1, min(int(args.get("limit", 50)), 200))
-        if self.closed.is_set() or not self.connected.is_set():
-            raise ValueError("Обработка Toolkit ещё не подключилась к выбранной базе.")
+        return self._request(tool, args, wait_for_reply)
+
+    def execute_change(self, tool, params):
+        if tool not in CHANGE_COMMANDS or not self.write_supported:
+            raise ValueError("Подключённая обработка не поддерживает эту операцию записи.")
+        return self._request(tool, params, None)
+
+    def _request(self, tool, args, wait_for_reply):
         cid = str(uuid.uuid4())
         entry = {"command": {"id": cid, "tool": tool, "params": args},
                  "done": threading.Event(), "reply": None}
         with self.lock:
+            if self.closed.is_set() or not self.connected.is_set():
+                raise ValueError("Обработка Toolkit ещё не подключилась к выбранной базе.")
             self.pending[cid] = entry
         try:
             self.commands.put_nowait(cid)
@@ -109,6 +121,8 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(404)
             return
         app.last_poll = time.monotonic()
+        write_capable = q.get("write_v1") == ["1"]
+        app.write_supported = write_capable
         app.connected.set()
         try:
             wait = max(0, min(float(q.get("timeout", ["1"])[0]), 2))
@@ -122,6 +136,12 @@ class Handler(BaseHTTPRequestHandler):
                 break
             with app.lock:
                 entry = app.pending.get(cid)
+                if entry and entry["command"]["tool"] in CHANGE_COMMANDS and not write_capable:
+                    entry["reply"] = {"success": False, "error": "Обработка не поддерживает операции записи."}
+                    entry["done"].set()
+                    entry = None
+                if entry:
+                    entry["delivered"] = True
             if entry:
                 self.reply(200, entry["command"])
                 return
@@ -155,7 +175,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             with app.lock:
                 entry = app.pending.get(data.get("id"))
-                if entry:
+                if entry and entry.get("delivered") and not entry["done"].is_set():
                     entry["reply"] = data
                     entry["done"].set()
             self.reply(200 if entry else 409, {"success": bool(entry)})

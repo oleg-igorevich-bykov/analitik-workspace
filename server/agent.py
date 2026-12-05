@@ -1,9 +1,11 @@
 import json
 import secrets
 from dataclasses import dataclass
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
-from .http import events, http
+from .context_window import CONTEXT_DEFAULTS, ContextWindow, context_profile, preview_result
+from .http import events, http, json_http
 
 PRESETS = {
     "custom": {"name": "Свой сервер", "url": "http://127.0.0.1:11434/v1", "model": ""},
@@ -12,6 +14,8 @@ PRESETS = {
     "deepseek": {"name": "DeepSeek", "url": "https://api.deepseek.com", "model": "deepseek-flash"},
     "gemini": {"name": "Gemini", "url": "https://generativelanguage.googleapis.com/v1beta/openai", "model": "gemini-2.5-flash"},
 }
+for preset in PRESETS.values():
+    preset.update(CONTEXT_DEFAULTS)
 
 
 @dataclass
@@ -24,10 +28,16 @@ class Paused(Exception):
     pass
 
 
+class Completion(dict):
+    def __init__(self, message, prompt_tokens):
+        super().__init__(message)
+        self.prompt_tokens = prompt_tokens
+
+
 TOOL_LIMIT = MAX_TOOL_LIMIT = 600
 
 
-def completion(profile, messages, tools, cancelled, delta):
+def completion_address(profile):
     url = profile["url"].rstrip("/")
     address = urlsplit(url)
     if address.scheme not in {"https", "http"} or not address.hostname or address.username or address.fragment or address.query:
@@ -38,27 +48,112 @@ def completion(profile, messages, tools, cancelled, delta):
         raise ValueError("Для передачи API-ключа по сети требуется HTTPS.")
     if not url.endswith("/chat/completions"):
         url += "/chat/completions"
-    payload = {"model": profile["model"], "messages": messages, "tools": tools, "stream": True}
+    return url
+
+
+def request_headers(profile):
     headers = {"Content-Type": "application/json", "Accept": "text/event-stream, application/json"}
     if profile.get("key"):
         headers["Authorization"] = "Bearer " + profile["key"]
+    return headers
+
+
+def provider_counter(profile):
+    settings = context_profile(profile)
+    if settings["tokenizer"] != "vllm":
+        return None
+    url = completion_address(profile).removesuffix("/chat/completions").removesuffix("/v1") + "/tokenize"
+    available = True
+
+    def count(messages, tools):
+        nonlocal available
+        if not available:
+            return None
+        try:
+            result = json_http(url, headers={**request_headers(profile), "Accept": "application/json"},
+                               payload={"model": profile["model"], "messages": messages, "tools": tools,
+                                        "add_generation_prompt": True}, timeout=8)
+            return result.get("count") if isinstance(result, dict) else None
+        except (OSError, ValueError):
+            available = False
+            return None
+
+    return count
+
+
+def open_completion(url, headers, payload):
+    def send(body):
+        return http(url, headers=headers, body=json.dumps(body, ensure_ascii=False).encode(), timeout=100)
+
+    try:
+        try:
+            return send(payload)
+        except HTTPError as error:
+            if error.code not in (400, 422) or b"stream_options" not in error.read(4096).lower():
+                raise
+            error.close()
+            return send({key: value for key, value in payload.items() if key != "stream_options"})
+    except HTTPError as error:
+        status = error.code
+        error.close()
+        reasons = {
+            401: "Проверьте ключ API.", 403: "Проверьте права доступа к модели.",
+            404: "Проверьте URL API и имя модели.", 429: "Провайдер ограничил частоту запросов."
+        }
+        note = reasons.get(status, "Провайдер отклонил запрос к модели.")
+        raise ValueError(f"HTTP {status}. {note}") from None
+
+
+def check_packet(packet):
+    if not isinstance(packet, dict):
+        raise ValueError("Провайдер вернул некорректный пакет ответа модели.")
+    if failure := packet.get("error"):
+        # A provider can include the full prompt or attached data in an error.
+        details = str(failure).lower()
+        known = {
+            "enginecore": "Сбой вычислительного процесса модели (EngineCore).",
+            "context_length_exceeded": "Сервер модели сообщил о превышении окна контекста.",
+            "out of memory": "Серверу модели не хватило памяти.",
+            "rate_limit": "Провайдер ограничил частоту запросов.",
+        }
+        message = next((label for code, label in known.items() if code in details),
+                       "Провайдер сообщил об ошибке во время ответа модели.")
+        raise ValueError(message)
+
+
+def usage_tokens(packet):
+    usage = packet.get("usage")
+    value = usage.get("prompt_tokens") if isinstance(usage, dict) else None
+    return value if type(value) is int and value > 0 else None
+
+
+def completion(profile, messages, tools, cancelled, delta):
+    url = completion_address(profile)
+    reserve = context_profile(profile)["response_reserve"]
+    payload = {"model": profile["model"], "messages": messages, "tools": tools, "stream": True,
+               "max_tokens": reserve, "stream_options": {"include_usage": True}}
     answer = {"role": "assistant", "content": None}
     calls = {}
     ended = False
-    with http(url, headers=headers, body=json.dumps(payload, ensure_ascii=False).encode(), timeout=100) as response:
+    prompt_tokens = None
+    with open_completion(url, request_headers(profile), payload) as response:
+        if cancelled.is_set():
+            raise InterruptedError()
         if response.headers.get_content_type() == "application/json":
-            choice = json.load(response)["choices"][0]
+            packet = json.load(response)
+            check_packet(packet)
+            choice = packet["choices"][0]
             message = choice["message"]
             delta(message.get("content") or "")
-            return message
+            return Completion(message, usage_tokens(packet))
         for line in events(response):
             if cancelled.is_set():
                 raise InterruptedError()
             if line == "[DONE]":
                 break
             packet = json.loads(line)
-            if packet.get("error"):
-                raise ValueError(str(packet["error"])[:600])
+            check_packet(packet)
+            prompt_tokens = usage_tokens(packet) or prompt_tokens
             if not packet.get("choices"):
                 continue
             choice = packet["choices"][0]
@@ -83,7 +178,7 @@ def completion(profile, messages, tools, cancelled, delta):
         raise ValueError("Модель закрыла поток до завершения ответа.")
     if calls:
         answer["tool_calls"] = [entry for _, entry in sorted(calls.items())]
-    return answer
+    return Completion(answer, prompt_tokens)
 
 
 def schema(name, description, parameters):
@@ -91,20 +186,42 @@ def schema(name, description, parameters):
 
 
 def run(profile, messages, tools, execute, emit, cancelled, *,
-        limit=TOOL_LIMIT, pending=None, save=lambda *_: None, prepare=lambda *_: None):
-    messages = list(messages)
+        limit=TOOL_LIMIT, pending=None, save=lambda *_: None, prepare=lambda *_: None, resume_tools=(),
+        preference=None, question="", context_stalled=None):
+    system = messages[0] if messages and messages[0]["role"] == "system" else None
+    messages = list(messages[1:] if system else messages)
+    prefix = [message for message in (system, preference) if message is not None]
+    context = ContextWindow(profile, tools, question, prefix, provider_counter(profile))
+    if context_stalled and context_stalled.get("profile") == context.profile:
+        context.stalled = context_stalled.get("fingerprint")
     pending = list(pending or [])
     count = 0
 
     def checkpoint(kind, payload, finished=False):
-        save(kind, payload, {"messages": messages[1:], "pending": pending, "finished": finished})
+        save(kind, payload, {"messages": messages, "pending": pending, "finished": finished,
+                             "context_stalled": {"profile": context.profile, "fingerprint": context.stalled}})
+
+    def context_event(usage):
+        checkpoint("context", usage)
+        emit("context", usage)
 
     while True:
         if cancelled.is_set():
             raise InterruptedError()
         if not pending:
-            answer = completion(profile, messages, tools, cancelled,
+            messages, usage = context.prepare(messages)
+            blocked = usage["input"] > context.budget
+            context_event({**usage, "blocked": blocked})
+            if blocked:
+                raise Paused("Вопрос, вложения, инструкции и нужные результаты превышают входной бюджет "
+                             f"модели ({usage['input']} из {context.budget} токенов). Сократите текст вопроса, "
+                             "личный промпт или вложения либо выберите модель с большим окном.")
+            if cancelled.is_set():
+                raise InterruptedError()
+            answer = completion(profile, [*prefix, *messages], tools, cancelled,
                                 lambda text: emit("text", {"text": text}) if text else None)
+            if actual := getattr(answer, "prompt_tokens", None):
+                context_event({**usage, "input": actual, "source": "provider"})
             calls = answer.get("tool_calls") or []
             if not calls and not answer.get("content"):
                 raise ValueError("Модель вернула пустой ответ.")
@@ -114,7 +231,7 @@ def run(profile, messages, tools, execute, emit, cancelled, *,
             pending = [{"call": call, "step": secrets.token_hex(12), "started": False} for call in calls]
             checkpoint("model", {"calls": len(calls)}, finished=not calls)
             if not pending:
-                return messages
+                return [*([system] if system else []), *messages]
         while pending:
             if cancelled.is_set():
                 raise InterruptedError()
@@ -133,17 +250,18 @@ def run(profile, messages, tools, execute, emit, cancelled, *,
                 failed = True
             else:
                 failed = False
-            if current["started"]:
+            if current["started"] and name not in resume_tools:
                 result = {"error": "Вызов начат до прерывания, результат неизвестен. Проверь состояние перед повтором."}
                 failed = True
             else:
-                count += 1
-                current["started"] = True
-                payload = {"id": step, "provider_id": call["id"], "name": name, "args": args}
-                if failed:
-                    payload["invalid_arguments"] = raw
-                checkpoint("tool", payload)
-                emit("tool", payload)
+                if not current["started"]:
+                    count += 1
+                    current["started"] = True
+                    payload = {"id": step, "provider_id": call["id"], "name": name, "args": args}
+                    if failed:
+                        payload["invalid_arguments"] = raw
+                    checkpoint("tool", payload)
+                    emit("tool", payload)
                 prepare(step, name)
                 try:
                     if failed:
@@ -153,17 +271,20 @@ def run(profile, messages, tools, execute, emit, cancelled, *,
                     result, failed = {"error": str(error)}, True
             shown = result.display if isinstance(result, ToolPresentation) else None
             result = result.message if isinstance(result, ToolPresentation) else result
-            output = json.dumps(result, ensure_ascii=False)
+            model_result = preview_result(name, result, question)
+            output = json.dumps(model_result, ensure_ascii=False)
             display = shown if shown is not None else result
             full = display
-            if len(output) > 14500:
-                excerpt = {"truncated": True, "excerpt": output[:14000], "hint": "Уточните фильтр или запросите следующую страницу."}
-                output = json.dumps(excerpt, ensure_ascii=False)
-                if shown is None:
-                    display = excerpt
+            if shown is None and model_result != result:
+                display = model_result
+            preview = json.dumps(display, ensure_ascii=False)
+            if shown is None and len(preview) > 14500:
+                display = {"truncated": True, "excerpt": preview[:14000]}
             pending.pop(0)
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": output})
             payload = {"id": step, "result": display, "error": failed}
+            if display != full:
+                payload["has_full_result"] = True
             checkpoint("result", {**payload, "full_result": full})
             emit("result", payload)
             if name == "rlm_execute" and failed and "execution call limit exceeded" in str(result).lower():

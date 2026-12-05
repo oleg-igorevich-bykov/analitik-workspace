@@ -19,7 +19,8 @@ $core = Join-Path $sdk 'lib\net462\Microsoft.Web.WebView2.Core.dll'
 $forms = Join-Path $sdk 'lib\net462\Microsoft.Web.WebView2.WinForms.dll'
 $sources = Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.cs' | Select-Object -ExpandProperty FullName
 $desktopManifest = Join-Path $PSScriptRoot 'AnalitikWorkspace.manifest'
-& $compiler /nologo /target:winexe /platform:x64 /codepage:65001 "/out:$app\AnalitikWorkspace.exe" "/win32manifest:$desktopManifest" /reference:System.Net.Http.dll /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll "/reference:$core" "/reference:$forms" @sources
+$icon = Join-Path $PSScriptRoot '..\web\src\assets\app.ico'
+& $compiler /nologo /target:winexe /platform:x64 /codepage:65001 "/out:$app\AnalitikWorkspace.exe" "/win32manifest:$desktopManifest" "/win32icon:$icon" "/resource:$icon,AnalitikWorkspace.ico" /reference:System.Net.Http.dll /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll "/reference:$core" "/reference:$forms" @sources
 if ($LASTEXITCODE -ne 0) { throw 'Desktop compilation failed.' }
 Copy-Item -LiteralPath $core,$forms,(Join-Path $sdk 'runtimes\win-x64\native\WebView2Loader.dll'),(Join-Path $sdk 'LICENSE.txt') -Destination $app
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'AnalitikWorkspace.exe.config') -Destination $app
@@ -48,7 +49,7 @@ try {
         sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash
         toolkitX64 = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $backendDirectory '_internal/toolkit/MCP_Toolkit.epf')).Hash
         toolkitX86 = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $backendDirectory '_internal/toolkit/MCP_Toolkit_x86.epf')).Hash
-        rules = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $backendDirectory '_internal/server/research.md')).Hash
+        backend = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $backendDirectory 'AnalitikWorkspaceServer.exe')).Hash
     } | ConvertTo-Json
     $bytes = [Text.Encoding]::UTF8.GetBytes($manifest)
     [IO.File]::WriteAllBytes((Join-Path $outputDirectory 'manifest.json'), $bytes)

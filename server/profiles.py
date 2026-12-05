@@ -3,6 +3,8 @@ import json
 import os
 import tempfile
 
+from .context_window import context_profile
+
 
 def windows_secret(value, protect):
     from ctypes import wintypes
@@ -49,10 +51,11 @@ class Profiles:
 
     def public(self):
         if self.profile:
-            return {k: v for k, v in self.profile.items() if k != "key"}
+            return {**{k: v for k, v in self.profile.items() if k != "key"}, **context_profile(self.profile)}
 
     def public_profiles(self):
-        return {preset: {**{k: v for k, v in profile.items() if k != "key"}, "has_key": bool(profile.get("key"))}
+        return {preset: {**{k: v for k, v in profile.items() if k != "key"},
+                         **context_profile(profile), "has_key": bool(profile.get("key"))}
                 for preset, profile in self.values.items()}
 
     def clear(self):
@@ -62,6 +65,7 @@ class Profiles:
 
     def apply(self, profile):
         preset = profile.get("preset", "custom")
+        context_profile(profile)
         updated = {**self.values, preset: {**profile, "preset": preset}}
         if os.name == "nt":
             encrypted = windows_secret(json.dumps({"active": preset, "profiles": updated}, ensure_ascii=False).encode(), True)

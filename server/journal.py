@@ -106,6 +106,36 @@ class Journal:
             rows = db.execute("SELECT stamp,kind,data FROM events WHERE turn=? ORDER BY seq", (turn,)).fetchall()
         return [{"time": when, "kind": kind, "data": json.loads(data)} for when, kind, data in rows]
 
+    def context_usage(self, scope, thread):
+        with self.db() as db:
+            rows = db.execute(
+                "SELECT e.data FROM events e JOIN turns t ON e.turn=t.id "
+                "WHERE t.scope=? AND t.thread=? AND e.kind='context' ORDER BY e.seq DESC",
+                (scope, thread),
+            )
+            row = rows.fetchone()
+            if not row:
+                return None
+            latest = json.loads(row[0])
+            for value, in rows if not latest.get("compression") else ():
+                earlier = json.loads(value)
+                if earlier["profile"] == latest["profile"] and earlier.get("compression"):
+                    latest["compression"] = earlier["compression"]
+                    break
+        return latest
+
+    def result(self, scope, thread, step):
+        with self.db() as db:
+            row = db.execute(
+                "SELECT e.data FROM events e JOIN turns t ON e.turn=t.id WHERE t.scope=? AND t.thread=? "
+                "AND e.kind='result' AND json_extract(e.data, '$.id')=? ORDER BY e.seq DESC LIMIT 1",
+                (scope, thread, step),
+            ).fetchone()
+        if row:
+            data = json.loads(row[0])
+            return {"result": data.get("full_result", data["result"])}
+        raise ValueError("Результат инструмента не найден в этом диалоге.")
+
     def _event(self, db, turn, kind, data):
         db.execute("INSERT INTO events(turn,stamp,kind,data) VALUES (?, ?, ?, ?)", (turn, stamp(), kind, dump(data)))
 

@@ -36,6 +36,10 @@ internal static class Program
 internal sealed class DesktopWindow : Form
 {
     private readonly WebView2 browser = new WebView2 { Dock = DockStyle.Fill };
+    private readonly Icon appIcon;
+    private readonly Icon trayIcon;
+    private readonly Bitmap openIcon;
+    private readonly Bitmap quitIcon;
     private readonly NotifyIcon tray;
     private readonly RegisteredWaitHandle activation;
     private readonly HttpClient http = new HttpClient(new HttpClientHandler { UseProxy = false });
@@ -53,12 +57,17 @@ internal sealed class DesktopWindow : Form
         Height = 880;
         MinimumSize = new Size(680, 480);
         StartPosition = FormStartPosition.CenterScreen;
-        Icon = SystemIcons.Application;
+        using (var icon = typeof(DesktopWindow).Assembly.GetManifestResourceStream("AnalitikWorkspace.ico"))
+            appIcon = new Icon(icon, SystemInformation.IconSize);
+        trayIcon = new Icon(appIcon, SystemInformation.SmallIconSize);
+        Icon = appIcon;
         Controls.Add(browser);
         var menu = new ContextMenuStrip();
-        menu.Items.Add("Открыть окно", null, (sender, e) => OpenWindow());
-        menu.Items.Add("Завершить работу", null, async (sender, e) => await Quit());
-        tray = new NotifyIcon { Icon = Icon, Text = "Аналитик 1С", ContextMenuStrip = menu };
+        openIcon = MenuIcon(false);
+        quitIcon = MenuIcon(true);
+        menu.Items.Add("Открыть окно", openIcon, (sender, e) => OpenWindow());
+        menu.Items.Add("Завершить работу", quitIcon, async (sender, e) => await Quit());
+        tray = new NotifyIcon { Icon = trayIcon, Text = Text, ContextMenuStrip = menu };
         tray.MouseClick += (sender, e) => { if (e.Button == MouseButtons.Left) OpenWindow(); };
         tray.BalloonTipClicked += (sender, e) => OpenWindow();
         var handle = Handle;
@@ -68,6 +77,30 @@ internal sealed class DesktopWindow : Form
         FormClosing += (sender, e) => {
             if (!closing && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); }
         };
+    }
+
+    private static Bitmap MenuIcon(bool quit)
+    {
+        var image = new Bitmap(32, 32);
+        using (var graphics = Graphics.FromImage(image))
+        using (var pen = new Pen(SystemColors.MenuText, 1.5f))
+        {
+            graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            graphics.ScaleTransform(2, 2);
+            pen.StartCap = pen.EndCap = System.Drawing.Drawing2D.LineCap.Round;
+            pen.LineJoin = System.Drawing.Drawing2D.LineJoin.Round;
+            if (quit)
+            {
+                graphics.DrawArc(pen, 2.5f, 2.5f, 11, 11, -50, 280);
+                graphics.DrawLine(pen, 8, 1.5f, 8, 7);
+            }
+            else
+            {
+                graphics.DrawRectangle(pen, 2, 3, 12, 10);
+                graphics.DrawLine(pen, 2, 6, 14, 6);
+            }
+        }
+        return image;
     }
 
     private async Task Start()
@@ -191,6 +224,9 @@ internal sealed class DesktopWindow : Form
             tray.Visible = false;
             tray.ContextMenuStrip.Dispose();
             tray.Dispose();
+            trayIcon.Dispose();
+            openIcon.Dispose();
+            quitIcon.Dispose();
             http.Dispose();
             if (server != null)
             {
@@ -199,5 +235,6 @@ internal sealed class DesktopWindow : Form
             }
         }
         base.Dispose(disposing);
+        if (disposing) appIcon.Dispose();
     }
 }

@@ -1,0 +1,37 @@
+.context-meter {
+  padding: 5px 12px 7px;
+  font-size: 0.79rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.context-meter:not(.composer .context-meter) { margin: 0 16px; }
+.context-meter summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 9px;
+  cursor: pointer;
+  width: fit-content;
+}
+.context-meter summary svg { width: 14px; height: 14px; }
+.context-meter summary:focus-visible { outline-offset: 3px; }
+.context-details {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 12px;
+  padding: 5px 0 2px;
+}
+.context-compression { font-weight: 600; }
+.context-track {
+  display: flex;
+  gap: 1px;
+  height: 5px;
+  margin-top: 4px;
+  border-radius: 4px;
+  overflow: hidden;
+}
+.context-track span { flex-basis: 0; }
+.context-used { background: #336ad1; }
+.context-over { background: #c53030; }
+.context-free { background: #cbd5e1; }
+.context-reserve { background: #9575cd; }

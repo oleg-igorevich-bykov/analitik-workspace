@@ -14,9 +14,11 @@ from urllib.parse import quote, urlsplit
 from .agent import MAX_TOOL_LIMIT, PRESETS, verify_model
 from .attachments import MAX_UPLOAD
 from .catalog import GIT, GATEWAY, ROOT, databases
-from .dialog_export import markdown, pdf
+from .context_window import context_profile
+from .dialog_export import markdown, pdf, redact
 from .exports import filename
 from .profiles import Profiles
+from .prompts import DEFAULT_PROMPT
 from .workplace import MAX_PROMPT_LENGTH, Workplace
 
 
@@ -98,6 +100,7 @@ class Handler(BaseHTTPRequestHandler):
                                 "model_profiles": self.server.profiles.public_profiles(),
                                 "tool_limit": app.tool_limit, "max_tool_limit": MAX_TOOL_LIMIT,
                                 "agent_prompt": app.agent_prompt, "max_prompt_length": MAX_PROMPT_LENGTH,
+                                "default_agent_prompt": DEFAULT_PROMPT,
                                 **app.session_status(), "boot": self.server.boot})
                 return
             if path == "/api/stop":
@@ -118,14 +121,17 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/attach":
                 self.send(200, app.attach(data["thread"], data["name"], data["content"]))
                 return
-            if path in {"/api/threads", "/api/thread", "/api/thread/export"}:
+            if path in {"/api/threads", "/api/thread", "/api/thread/export", "/api/thread/result"}:
                 if not app.context:
                     raise ValueError("Выберите проект и базу.")
                 if path == "/api/threads":
                     self.send(200, app.threads())
                     return
                 thread_id = data["thread"]
-                thread = app.thread(thread_id)
+                if path == "/api/thread/result":
+                    self.send(200, redact(app.journal.result(app.scope, thread_id, data["id"])))
+                    return
+                thread = app.thread(thread_id, self.server.profiles.profile)
                 if path == "/api/thread":
                     self.send(200, thread)
                     return
@@ -143,6 +149,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path in {"/api/model/test", "/api/model/apply"}:
                 profile = {k: str(data.get(k, "")).strip() for k in ("preset", "url", "model", "key")}
+                profile.update(context_profile(data))
                 if profile["preset"] not in PRESETS:
                     raise ValueError("Выберите известный профиль модели.")
                 saved = self.server.profiles.get(profile["preset"])
@@ -178,6 +185,13 @@ class Handler(BaseHTTPRequestHandler):
                     result = app.set_chat_settings(data.get("tool_limit"), data.get("agent_prompt"))
                 elif not app.context:
                     raise ValueError("Выберите проект и базу.")
+                elif path == "/api/write/decision":
+                    if self.headers.get("Origin") != self.server.address:
+                        self.send(403, {"error": "Примите решение о записи в окне приложения."})
+                        return
+                    if not isinstance(data, dict) or set(data) != {"thread", "id", "decision"}:
+                        raise ValueError("Передайте только диалог, предложение и решение.")
+                    result = app.writes.decide(data["thread"], data["id"], data["decision"])
                 elif path == "/api/chat":
                     self.chat(app, data)
                     return

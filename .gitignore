@@ -7,3 +7,4 @@ static/
 dist/
 build/
 *.spec
+!/AnalitikWorkspace.spec

@@ -12,6 +12,10 @@ SECRET_KEYS = {"authorization", "cookie", "set_cookie", "password", "one_c_passw
                "access_token", "refresh_token", "bearer_token", "session_id", "mcp_session_id"}
 LABELS = {"tool": "Вызов инструмента", "dispatch": "Отправленные параметры", "mcp_response": "Ответ MCP",
           "result": "Результат", "cleanup": "Закрытие сеанса", "status": "Состояние", "model": "Шаг модели"}
+LABELS.update(write_proposal="Предложение записи в 1С", write_decision="Решение аналитика",
+              write_result="Результат записи в 1С", write_inspection="Проверка текущих данных в 1С",
+              write_inspection_closed="Завершение проверки аналитиком", write_proposal_replaced="Замена предложения",
+              write_preview_error="Ошибка повторного предпросмотра")
 PHASES = {"running": "Выполняется", "paused": "На паузе", "stopped": "Остановлен", "interrupted": "Прерван", "done": "Завершён"}
 
 
