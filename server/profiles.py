@@ -4,6 +4,7 @@ import os
 import tempfile
 
 from .context_window import context_profile
+from .model_limits import ModelWindows, window_mode
 
 
 def windows_secret(value, protect):
@@ -31,6 +32,7 @@ class Profiles:
         self.path = directory / "model.dpapi"
         self.active = None
         self.values = {}
+        self.windows = ModelWindows()
         if os.name == "nt" and self.path.is_file():
             try:
                 saved = json.loads(windows_secret(self.path.read_bytes(), False))
@@ -49,19 +51,28 @@ class Profiles:
     def get(self, preset):
         return self.values.get(preset)
 
+    def resolve(self, profile, refresh=False):
+        return self.windows.resolve(profile, refresh)
+
+    def current(self):
+        profile = self.profile
+        return self.resolve(profile) if profile else None
+
     def public(self):
-        if self.profile:
-            return {**{k: v for k, v in self.profile.items() if k != "key"}, **context_profile(self.profile)}
+        profile = self.current()
+        if profile:
+            return {k: v for k, v in profile.items() if k != "key"}
 
     def public_profiles(self):
         return {preset: {**{k: v for k, v in profile.items() if k != "key"},
-                         **context_profile(profile), "has_key": bool(profile.get("key"))}
+                         **context_profile(profile), "context_mode": window_mode(profile), "has_key": bool(profile.get("key"))}
                 for preset, profile in self.values.items()}
 
     def clear(self):
         self.path.unlink(missing_ok=True)
         self.active = None
         self.values.clear()
+        self.windows = ModelWindows()
 
     def apply(self, profile):
         preset = profile.get("preset", "custom")

@@ -15,14 +15,16 @@ def http(url, *, method=None, headers=None, body=None, timeout=25):
     return opener.open(Request(url, headers=headers or {}, data=body, method=method), timeout=timeout)
 
 
-def json_http(url, *, payload=None, headers=None, method=None, timeout=25):
+def json_http(url, *, payload=None, headers=None, method=None, timeout=25, max_bytes=None):
     headers = {"Accept": "application/json", **(headers or {})}
     body = None
     if payload is not None:
         headers["Content-Type"] = "application/json"
         body = json.dumps(payload, ensure_ascii=False).encode()
     with http(url, method=method, headers=headers, body=body, timeout=timeout) as response:
-        raw = response.read()
+        raw = response.read() if max_bytes is None else response.read(max_bytes + 1)
+        if max_bytes is not None and len(raw) > max_bytes:
+            raise ValueError("Слишком большой ответ API.")
         return json.loads(raw) if raw else None
 
 

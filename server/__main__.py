@@ -14,7 +14,7 @@ from urllib.parse import quote, urlsplit
 from .agent import MAX_TOOL_LIMIT, PRESETS, verify_model
 from .attachments import MAX_UPLOAD
 from .catalog import GIT, GATEWAY, ROOT, databases
-from .context_window import context_profile
+from .model_limits import window_mode
 from .dialog_export import markdown, pdf, redact
 from .exports import filename
 from .profiles import Profiles
@@ -131,7 +131,7 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/api/thread/result":
                     self.send(200, redact(app.journal.result(app.scope, thread_id, data["id"])))
                     return
-                thread = app.thread(thread_id, self.server.profiles.profile)
+                thread = app.thread(thread_id, self.server.profiles.current())
                 if path == "/api/thread":
                     self.send(200, thread)
                     return
@@ -149,18 +149,21 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path in {"/api/model/test", "/api/model/apply"}:
                 profile = {k: str(data.get(k, "")).strip() for k in ("preset", "url", "model", "key")}
-                profile.update(context_profile(data))
+                profile.update({k: data[k] for k in ("context_window", "response_reserve", "tokenizer") if k in data})
+                profile["context_mode"] = window_mode(data)
                 if profile["preset"] not in PRESETS:
                     raise ValueError("Выберите известный профиль модели.")
                 saved = self.server.profiles.get(profile["preset"])
                 if not profile["key"] and saved and profile["url"].rstrip("/") == saved["url"].rstrip("/"):
                     profile["key"] = saved.get("key", "")
+                profile = self.server.profiles.resolve(profile, refresh=path.endswith("/test"))
                 if path.endswith("/test") or profile != self.server.checked_profile:
                     verify_model(profile, threading.Event())
                     self.server.checked_profile = profile
                 if path.endswith("/apply"):
                     self.server.profiles.apply(profile)
-                self.send(200, {"ok": True, "model_profiles": self.server.profiles.public_profiles()})
+                self.send(200, {"ok": True, "profile": {k: v for k, v in profile.items() if k != "key"},
+                                "model_profiles": self.server.profiles.public_profiles()})
                 return
             if not app.run_lock.acquire(blocking=False):
                 self.send(409, {"error": "Дождитесь завершения текущего запроса."})
@@ -213,9 +216,10 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(data.get("thread"), str) or (not data.get("resume") and
                 (not isinstance(data.get("question"), str) or not data["question"].strip())):
             raise ValueError("Введите вопрос.")
-        if not self.server.profiles.profile:
+        profile = self.server.profiles.current()
+        if not profile:
             raise ValueError("Сначала настройте модель.")
-        data["profile"] = self.server.profiles.profile
+        data["profile"] = profile
         cancel = self.server.cancel = threading.Event()
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")

@@ -1,8 +1,43 @@
 from contextlib import suppress
+from http.client import HTTPException
 from itertools import count
 import json
+import re
+from urllib.error import HTTPError, URLError
 
 from .http import events, http
+
+
+def error_message(value):
+    if isinstance(value, dict):
+        value = value.get("message") or value
+    return str(value)
+
+
+def execution_limit_exceeded(value):
+    return bool(re.fullmatch(r"Execution call limit exceeded: \d+ >= \d+", error_message(value).strip(), re.I))
+
+
+class MCPToolError(ValueError):
+    def __init__(self, value):
+        if isinstance(value, dict):
+            self.result = {**value, "error": value.get("error") or "Инструмент сообщил об ошибке без описания."}
+        else:
+            self.result = {"error": value}
+        super().__init__(error_message(self.result["error"])[:600])
+
+
+def transport_error_kind(error):
+    if isinstance(error, HTTPError):
+        if error.code in {408, 504}:
+            return "timeout"
+        if 500 <= error.code < 600:
+            return "server_error"
+    elif isinstance(error, TimeoutError) or (isinstance(error, URLError) and isinstance(error.reason, TimeoutError)):
+        return "timeout"
+    elif isinstance(error, (OSError, HTTPException)):
+        return "connection_error"
+    return None
 
 
 class MCP:
@@ -27,6 +62,8 @@ class MCP:
                 packet = next((p for p in packets if p.get("id") == payload["id"]), {})
             else:
                 packet = json.load(response)
+        if method == "tools/call" and packet.get("id") == payload["id"] and "error" in packet:
+            raise MCPToolError({"error": packet["error"]})
         if packet.get("id") != payload["id"] or "result" not in packet:
             raise ValueError(str(packet.get("error", "Некорректный ответ MCP"))[:600])
         return packet["result"]
@@ -66,7 +103,7 @@ class MCP:
         if self.observe:
             self.observe(result)
         value = result.get("structuredContent")
-        if value and set(value) == {"result"}:
+        if isinstance(value, dict) and value.keys() == {"result"}:
             value = value["result"]
         if value is None:
             content = [item["text"] for item in result.get("content", []) if item.get("type") == "text"]
@@ -75,5 +112,5 @@ class MCP:
             with suppress(ValueError):
                 value = json.loads(value)
         if result.get("isError") or isinstance(value, dict) and (value.get("error") or value.get("success") is False):
-            raise ValueError(str(value.get("error") or value if isinstance(value, dict) else value)[:600])
+            raise MCPToolError(value)
         return value

@@ -5,7 +5,7 @@ import {AssistantRuntimeProvider, ThreadPrimitive, MessagePrimitive, ComposerPri
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {Icon, IconField} from "./icons.jsx";
-import {ContextMeter} from "./context-meter.jsx";
+import {ContextMeter, windowSources} from "./context-meter.jsx";
 import {WriteProposals} from "./write-proposals.jsx";
 import appIcon from "./assets/app.ico";
 import "./style.css";
@@ -359,10 +359,19 @@ function ModelSettings({presets, profile, known, save, close, chatSettings, maxT
   const [chatFeedback, setChatFeedback] = useState(null);
   const hasSavedKey = known[form.preset]?.has_key && form.url.trim().replace(/\/$/,"") ===
     known[form.preset].url.replace(/\/$/,"");
-  const change = (key, value) => {setTested(false); setError(""); setForm(f => ({...f,[key]:value}));};
+  const manual = form.context_mode === "manual";
+  const change = (key, value) => {
+    setTested(false); setError("");
+    const resetSource = ["url","model","key","context_mode"].includes(key);
+    setForm(f => ({...f, context_source:resetSource ? undefined : f.context_source, [key]:value}));
+  };
   const verify = async () => {
     setBusy(true); setError("");
-    try {await api("model/test", form); setTested(true);}
+    try {
+      const result = await api("model/test", form);
+      setForm(f => ({...f,...result.profile}));
+      setTested(true);
+    }
     catch (e) {setError(e.message);}
     finally {setBusy(false);}
   };
@@ -390,10 +399,17 @@ function ModelSettings({presets, profile, known, save, close, chatSettings, maxT
       }}>{Object.entries(presets).map(([id,p]) => <option key={id} value={id}>{p.name}</option>)}</select></IconField></label>
       <label>Базовый URL<IconField name="link"><input value={form.url} onChange={e=>change("url",e.target.value)} /></IconField></label>
       <label>Имя модели<IconField name="chip"><input value={form.model} onChange={e=>change("model",e.target.value)} /></IconField></label>
-      <label>Окно контекста, токенов<IconField name="layers">
-        <input type="number" min="256" max="2000000" value={form.context_window}
+      <label>Окно контекста<IconField name="layers"><select value={form.context_mode ?? "auto"}
+        onChange={e=>change("context_mode",e.target.value)}>
+        <option value="auto">Определять автоматически</option>
+        <option value="manual">Задать вручную</option>
+      </select></IconField></label>
+      {manual ? <label>Окно контекста, токенов<IconField name="layers">
+        <input type="number" min="256" max="2147483647" value={form.context_window}
           onChange={e=>change("context_window", Number(e.target.value))} />
-      </IconField></label>
+      </IconField></label> : <p role="status">{form.context_source
+        ? `${form.context_window.toLocaleString("ru-RU")} токенов. ${windowSources[form.context_source]}`
+        : "Размер окна появится после проверки модели."}</p>}
       <label>Резерв на ответ, токенов<IconField name="gauge">
         <input type="number" min="1" max={form.context_window - 1} value={form.response_reserve}
           onChange={e=>change("response_reserve", Number(e.target.value))} />
@@ -415,8 +431,7 @@ function ModelSettings({presets, profile, known, save, close, chatSettings, maxT
         setBusy(true);setError("");
         try {
           const result=await api("model/apply", form);
-          const {key, ...selection} = form;
-          save(selection, result.model_profiles);
+          save(result.profile, result.model_profiles);
         } catch(e) {setError(e.message);}
         finally {setBusy(false);}
       }}><Icon name="check" />Применить</button></div>

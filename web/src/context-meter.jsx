@@ -3,6 +3,12 @@ import {Icon} from "./icons.jsx";
 import "./context-meter.css";
 
 const number = new Intl.NumberFormat("ru-RU");
+export const windowSources = {
+  provider: "Лимит сообщает API модели.",
+  catalog: "Лимит из документации провайдера.",
+  fallback: "Провайдер не сообщил лимит. Используется запасное окно.",
+  manual: "Лимит задан вручную.",
+};
 const sourceLabels = {
   estimate: "Оценка приложения с запасом для текста и изображений.",
   tokenizer: "Подсчёт токенизатора модели перед отправкой.",
@@ -19,12 +25,13 @@ export function ContextMeter({usage, profile}) {
   const percent = Math.round(input / windowSize * 100);
   const label = usage
     ? `Контекст · ${usage.source === "estimate" ? "≈" : ""}${number.format(input)} из ${number.format(windowSize)} · ${percent}%`
-    : "Контекст · оценка появится при следующем запросе";
+    : `Окно контекста · ${number.format(windowSize)} токенов`;
   const reserveLabel = `Резерв на ответ — ${number.format(reserve)} токенов.`;
   const source = sourceLabels[usage?.source];
+  const windowSource = windowSources[usage?.window_source ?? profile.context_source];
   return <div className="context-meter">
     <details>
-      <summary title={[source, reserveLabel].filter(Boolean).join(" ")}>
+      <summary title={[windowSource, source, reserveLabel].filter(Boolean).join(" ")}>
         <Icon name="layers" />
         <span className="context-label" role="status">{label}</span>
         {usage?.compression && <span className="context-compression">
@@ -32,6 +39,7 @@ export function ContextMeter({usage, profile}) {
         </span>}
       </summary>
       <div className="context-details">
+        {windowSource && <span>{windowSource}</span>}
         {source && <span>{source}</span>}
         {usage && <span>Свободно во входном бюджете — {number.format(free)} токенов.</span>}
         <span>{reserveLabel}</span>

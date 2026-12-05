@@ -1,4 +1,5 @@
 import base64
+from hashlib import sha256
 from io import BytesIO
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -11,7 +12,7 @@ from unittest.mock import patch
 from PIL import Image
 
 from server.agent import Paused, run
-from server.context_window import ContextWindow, context_profile, estimate, preview_result, shrink, words
+from server.context_window import ContextWindow, compact_json, context_profile, estimate, preview_result, shrink, words
 from server.dialog_export import markdown
 from server.prompts import DEFAULT_PROMPT, REQUIRED_PROMPT
 from server.workplace import Workplace
@@ -29,6 +30,82 @@ def image_part():
 
 
 class ContextTests(unittest.TestCase):
+    def test_exact_compaction_starts_only_above_the_input_budget(self):
+        profile = {"context_window": 1200, "response_reserve": 200}
+        messages = [{"role": "assistant", "content": "a" * 3000}, {"role": "user", "content": "Q"}]
+        for tokens, should_compress in ((950, False), (1000, False), (1001, True)):
+            with self.subTest(tokens=tokens):
+                def count(payload, _tools):
+                    return tokens if payload == messages else 400
+
+                prepared, usage = ContextWindow(profile, [], counter=count).prepare(messages)
+                self.assertEqual(prepared != messages, should_compress)
+                self.assertEqual(usage["input"], 400 if should_compress else tokens)
+                self.assertEqual(usage["source"], "tokenizer")
+
+    def test_estimated_compaction_starts_strictly_above_ninety_five_percent(self):
+        profile = {"context_window": 1200, "response_reserve": 200}
+        for size, tokens, should_compress in ((2427, 950, False), (2428, 951, True)):
+            with self.subTest(tokens=tokens):
+                messages = [{"role": "assistant", "content": "a" * size}, {"role": "user", "content": "Q"}]
+                prepared, usage = ContextWindow(profile, [], counter=lambda *_: None).prepare(messages)
+                self.assertEqual(prepared != messages, should_compress)
+                self.assertEqual(usage["source"], "estimate")
+                if should_compress:
+                    self.assertEqual(usage["compression"]["before"], tokens)
+                    self.assertLessEqual(usage["input"], 450)
+                else:
+                    self.assertEqual(usage["input"], tokens)
+
+    def test_compaction_aims_for_forty_five_percent_with_complete_latest_exchange(self):
+        messages = [{"role": "user", "content": "Current question "}]
+        for call_id in ("old0", "old1", "last"):
+            messages.extend([
+                {"role": "assistant", "tool_calls": [tool(call_id)]},
+                {"role": "tool", "tool_call_id": call_id,
+                 "content": "{}" if call_id == "last" else json.dumps({"stdout": "wow " * 350})},
+            ])
+        for window, target in ((1300, 495), (1200, 450)):
+            with self.subTest(target=target):
+                profile = {"context_window": window, "response_reserve": 200}
+                prepared, usage = ContextWindow(profile, []).prepare(messages)
+                self.assertEqual(prepared[0], messages[0])
+                self.assertEqual(prepared[-2:], messages[-2:])
+                self.assertNotIn("old1", [message.get("tool_call_id") for message in prepared])
+                if target == 495:
+                    self.assertLessEqual(usage["input"], target)
+                else:
+                    self.assertGreater(usage["input"], target)
+                    self.assertLess(usage["input"], 500)
+                    self.assertIn("compression", usage)
+
+    def test_tokenizer_fallback_does_not_mistake_an_expansion_for_compression(self):
+        profile = {"context_window": 1200, "response_reserve": 200}
+        messages = [{"role": "assistant", "content": "a" * 600}, {"role": "user", "content": "Q"}]
+        meter = ContextWindow(profile, [], counter=lambda payload, _: 1001 if payload == messages else None)
+        prepared, usage = meter.prepare(messages)
+        self.assertEqual(prepared, messages)
+        self.assertEqual((usage["input"], usage["source"]), (1001, "tokenizer"))
+        self.assertNotIn("compression", usage)
+
+    def test_tokenizer_fallback_keeps_a_known_reduction_when_estimates_exceed_original(self):
+        profile = {"context_window": 1200, "response_reserve": 200}
+        messages = [{"role": "assistant", "content": "a" * 600}, {"role": "user", "content": "Q"}]
+        counts = iter((1001, 650))
+        meter = ContextWindow(profile, [], counter=lambda *_: next(counts, None))
+        prepared, usage = meter.prepare(messages)
+        self.assertNotEqual(prepared, messages)
+        self.assertEqual((usage["input"], usage["source"]), (650, "tokenizer"))
+        self.assertEqual(usage["compression"], {"before": 1001, "after": 650})
+
+    def test_resume_rechecks_an_old_stall_under_the_new_policy(self):
+        profile = {"context_window": 1200, "response_reserve": 200}
+        messages = [{"role": "assistant", "content": "a" * 3000}, {"role": "user", "content": "Q"}]
+        previous = sha256(compact_json(messages).encode()).hexdigest()
+        prepared, usage = ContextWindow(profile, []).prepare(messages, stalled=previous)
+        self.assertNotEqual(prepared, messages)
+        self.assertLessEqual(usage["input"], 450)
+
     def test_stream_reports_provider_usage_and_resumes_after_over_budget_history_was_compacted(self):
         sent = []
         calls = []

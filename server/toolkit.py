@@ -17,7 +17,16 @@ def schema(kind, **kwargs):
 
 TOOL_FIELDS = {
     "get_metadata": {
-        **{k: schema("string") for k in ("filter", "meta_type", "name_mask", "extension_name", "attribute_mask")},
+        "filter": schema("string", description="Полное имя объекта Тип.Имя из поля ПолноеИмя для чтения его деталей."),
+        "name_mask": schema("string", description="Поиск по фрагменту имени или синонима без учёта регистра."),
+        "meta_type": schema("string", description=(
+            "Корневой тип Toolkit в единственном числе, например Документ, РегистрСведений, "
+            "ОбщийМодуль, ПодпискаНаСобытие, РегламентноеЗадание. "
+            "Для поиска по всем типам опусти параметр или передай '*'. "
+            "Имена категорий RLM и каталогов исходников относятся к другому пространству имён."
+        )),
+        "extension_name": schema("string"),
+        "attribute_mask": schema("string", description="Фрагмент имени или синонима реквизита."),
         "sections": schema("array", items=schema("string")),
         **{k: schema("integer", minimum=0) for k in ("offset", "types_offset", "types_limit")},
         "limit": schema("integer", minimum=1, maximum=200),
@@ -28,7 +37,7 @@ TOOL_FIELDS = {
 TOOLS = [{"name": name, "description": desc,
           "inputSchema": dict(type="object", properties=TOOL_FIELDS[name], additionalProperties=False,
                               required=["query"] if name == "execute_query" else [])}
-         for name, desc in (("get_metadata", "Структура, реквизиты, регистры и расширения выбранной базы 1С."),
+         for name, desc in (("get_metadata", "Метаданные выбранной базы 1С. Поиск через name_mask, детали через filter."),
                             ("execute_query", "Чтение данных запросом 1С. Передавай значения условий в params."))]
 
 CHANGE_COMMANDS = {"preview_change", "apply_change", "inspect_change"}

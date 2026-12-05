@@ -1,4 +1,5 @@
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
+from http.client import HTTPException
 import json
 import ntpath
 import os
@@ -12,7 +13,7 @@ import uuid
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
-from .agent import MAX_TOOL_LIMIT, Paused, TOOL_LIMIT, ToolPresentation, run, schema
+from .agent import MAX_TOOL_LIMIT, Paused, TOOL_LIMIT, ToolPresentation, restore_failed_calls, run, schema
 from .attachments import IMAGE_TYPES, extract
 from .catalog import (GIT, GATEWAY, PasswordLogin, authenticated_command, client_command, databases, gitea_login,
                       index_for, parse_connection, repositories)
@@ -21,7 +22,7 @@ from .http import json_http
 from .journal import Journal, previous_rlm_session, project as project_events
 from .exports import NAMES as EXPORT_NAMES, TOOLS as EXPORT_TOOLS, make
 from .launcher import launch_client
-from .mcp import MCP
+from .mcp import MCP, MCPToolError, execution_limit_exceeded, transport_error_kind
 from .prompts import DEFAULT_PROMPT, REQUIRED_PROMPT, task_hints
 from .session import ActiveSession, restore_login, save_login
 from .toolkit import Toolkit
@@ -61,8 +62,10 @@ def rlm_start_args(args, project, question, properties, tool_limit=TOOL_LIMIT):
 
 
 def rlm_execution_rejected(error, session_id):
+    if isinstance(error, MCPToolError) and error.result.get("execution_unknown") is True:
+        return False
     reason = str(error)
-    if re.fullmatch(r"Execution call limit exceeded: \d+ >= \d+", reason):
+    if execution_limit_exceeded(reason):
         return True
     return reason in {
         f"Session '{session_id}' not found or expired",
@@ -668,10 +671,12 @@ class Workplace:
             f"выбранная база {json.dumps(context['base'], ensure_ascii=False)}."
         ]
         rlm = snapshot.get("rlm")
+        failed_calls = snapshot.get("failed_calls")
         if resumed:
             directive.append("Продолжи незавершённый ответ по сохранённым результатам. "
                              "Если результат вызова неизвестен, сначала проверь его состояние.")
             events = self.journal.events(turn)
+            failed_calls = restore_failed_calls(failed_calls, events)
             if "rlm" not in snapshot:
                 rlm = previous_rlm_session(events)
             partial = []
@@ -712,7 +717,11 @@ class Workplace:
                         spec = tool["inputSchema"]
                         if name == "rlm_projects":
                             spec = {"type": "object", "properties": {}, "additionalProperties": False}
-                        tools.append(schema(name, tool.get("description") or name, spec))
+                        description = tool.get("description") or name
+                        if name == "rlm_help":
+                            description += (" Справка по помощникам индекса: проверь сигнатуру и структуру результата "
+                                            "перед новым вызовом.")
+                        tools.append(schema(name, description, spec))
                         dispatch[name] = client
                         schemas[name] = spec
             available = {tool["function"]["name"] for tool in tools}
@@ -737,6 +746,32 @@ class Workplace:
                     return connection.call(name, args)
                 finally:
                     connection.observe = None
+
+            def read(client, name, args):
+                toolkit_read = name in DATA and bool(self.base_settings)
+                retry_reason = None
+                while True:
+                    details = {"retry": True, "retry_reason": retry_reason} if retry_reason else {}
+                    try:
+                        connection = self.toolkit_connection() if toolkit_read else nullcontext(client)
+                        with connection as current:
+                            return call(current, name, args, **details)
+                    except (OSError, HTTPException) as error:
+                        kind = transport_error_kind(error)
+                        if retry_reason or not kind:
+                            raise
+                        retryable_status = isinstance(error, HTTPError) and error.code in {500, 502, 503}
+                        if isinstance(error, HTTPError) and not retryable_status:
+                            raise
+                        if cancelled.is_set():
+                            raise InterruptedError() from error
+                        if toolkit_read and not self.toolkit_polling(time.monotonic()):
+                            self.recover_base(idle=True)
+                            if not self.base_alive():
+                                raise
+                        elif not retryable_status:
+                            raise
+                        retry_reason = kind
 
             def start_rlm(args, recovering=False):
                 nonlocal rlm
@@ -806,24 +841,15 @@ class Workplace:
                               if rlm["session_id"] else {"success": True})
                     rlm = None
                     return result
-                if name in DATA and self.base_settings:
-                    try:
-                        with self.toolkit_connection() as current:
-                            return call(current, name, args)
-                    except (OSError, ValueError):
-                        if self.toolkit_polling(time.monotonic()):
-                            raise
-                        self.recover_base(idle=True)
-                        if not self.base_alive():
-                            raise
-                        with self.toolkit_connection() as current:
-                            return call(current, name, args, retry=True)
+                if name in DATA or name in {"rlm_help", "rlm_projects"}:
+                    return read(client, name, args)
                 return call(client, name, args)
 
             output = messages if snapshot.get("finished") else run(
                 profile, messages, tools, execute, track, cancelled, limit=self.tool_limit,
                 pending=snapshot["pending"], prepare=prepare, save=save, resume_tools=(PROPOSE,),
-                preference=preference, question=question, context_stalled=snapshot.get("context_stalled"))
+                preference=preference, question=question, context_stalled=snapshot.get("context_stalled"),
+                failed_calls=failed_calls)
             if index is not None and rlm and rlm["session_id"]:
                 close_rlm(rlm["session_id"])
             return output
