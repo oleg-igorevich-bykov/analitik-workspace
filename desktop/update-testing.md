@@ -1,25 +1,66 @@
 # Проверка обновления Desktop на локальных пакетах
 
-Соберите текущий backend и интерфейс, затем упакуйте две версии с одним новым тестовым ключом. В примере используется каталог `dist/AnalitikWorkspaceServer`.
+Нужны Windows, WebView2 Runtime, SDK WebView2, Node.js с поддержкой WebSocket и Python из окружения сборки с зависимостями из `requirements.txt` и PyInstaller. Выполняйте команды из корня проекта. Для пакетов используйте новый каталог и отдельный тестовый ключ. Клиент из пакета запускается с изолированным профилем Windows.
 
 ```powershell
-pwsh -File desktop/package.ps1 -WebViewSdk build/webview2-sdk -Backend dist/AnalitikWorkspaceServer -Output build/update-old -Version 91.0.1 -SigningKey build/update-test.dpapi -UpdateTest
-pwsh -File desktop/package.ps1 -WebViewSdk build/webview2-sdk -Backend dist/AnalitikWorkspaceServer -Output build/update-next -Version 91.0.2 -SigningKey build/update-test.dpapi -UpdateTest
-python desktop/update-fixture.py build/update-next v91.0.2 --chunk-delay 0.04
+$python = (Resolve-Path 'build/package-venv/Scripts/python.exe').Path
+$checks = 'build/stream-update-check'
+New-Item -ItemType Directory -Path $checks -Force | Out-Null
+pwsh -File build.ps1 -DesktopBackend -Python $python
+pwsh -File desktop/package.ps1 -WebViewSdk build/webview2-sdk -Backend dist/AnalitikWorkspaceServer -Output "$checks/old" -Version 91.0.1 -SigningKey "$checks/test.dpapi" -UpdateTest
+pwsh -File desktop/package.ps1 -WebViewSdk build/webview2-sdk -Backend dist/AnalitikWorkspaceServer -Output "$checks/next" -Version 91.0.2 -SigningKey "$checks/test.dpapi" -UpdateTest
+Copy-Item -LiteralPath 'dist/AnalitikWorkspaceServer' -Destination "$checks/broken-backend" -Recurse
+[IO.File]::WriteAllText((Join-Path (Resolve-Path "$checks/broken-backend") 'AnalitikWorkspaceServer.exe'), 'Unstartable test backend')
+pwsh -File desktop/package.ps1 -WebViewSdk build/webview2-sdk -Backend "$checks/broken-backend" -Output "$checks/broken" -Version 91.0.3 -SigningKey "$checks/test.dpapi" -UpdateTest
+pwsh -File desktop/package.ps1 -WebViewSdk build/webview2-sdk -Backend dist/AnalitikWorkspaceServer -Output "$checks/fixed" -Version 91.0.4 -SigningKey "$checks/test.dpapi" -UpdateTest
 ```
 
-В другом терминале задайте изолированный профиль и запустите первую сборку.
+`check-update.cjs` поднимает локальный источник подписанных пакетов и проверяет реальное окно WebView2, версию сервера и файлы активации. Каждый прогон создаёт отдельный профиль в каталоге пакетов. В автоматической проверке интервал сокращён до 1500 мс через `ANALITIK_UPDATE_TEST_INTERVAL_MS`. Обычная сборка проверяет выпуски каждые 30 минут и использует GitHub.
+
+## Холодный запуск
 
 ```powershell
-$env:LOCALAPPDATA = Join-Path $PWD 'build/update-test-profile'
+node desktop/check-update.cjs cold $checks $python
+node desktop/check-update.cjs no-update $checks $python
+node desktop/check-update.cjs offline $checks $python
+node desktop/check-update.cjs offline-ready $checks $python
+```
+
+При доступном подписанном обновлении первое рабочее окно показывает 91.0.2. Старое окно не появляется во время загрузки. При равной версии или отключённом источнике открывается 91.0.1. Сценарий `offline-ready` подготавливает пакет, выключает источник, закрывает приложение и проверяет автоматическую активацию 91.0.2 при следующем запуске.
+
+## Обновление во время работы
+
+```powershell
+node desktop/check-update.cjs background $checks $python
+```
+
+Сценарий начинает с выпуска 91.0.1, открывает чат с локальной тестовой моделью и скрывает окно в трей. Источник переключается на 91.0.2. Повторный запуск восстанавливает существующее окно. В окне меняется ход загрузки, а после проверки сразу видна кнопка «Перезапустить для обновления». Пока модель отвечает, кнопка недоступна, а сервер возвращает 409 при попытке перезапуска. После продолжения ответа перезапуск активирует 91.0.2 и сохраняет профиль модели.
+
+## Ошибки и откат
+
+```powershell
+node desktop/check-update.cjs disconnect $checks $python
+node desktop/check-update.cjs archive $checks $python
+node desktop/check-update.cjs signature $checks $python
+node desktop/check-update.cjs rollback $checks $python
+node desktop/check-update.cjs rollback-recovery $checks $python
+```
+
+Ошибки загрузки, SHA-256 и подписи оставляют 91.0.1 доступной. При неудачном старте подписанной 91.0.3 клиент возвращает 91.0.1 и показывает причину. Та же сборка автоматически не загружается повторно. После переключения источника на 91.0.4 периодическая проверка готовит исправленный выпуск.
+
+Для ручной проверки запустите источник и клиент в разных терминалах с теми же каталогами.
+
+```powershell
+& $python desktop/update-fixture.py "$checks/next" v91.0.2 --chunk-delay 0.04
+```
+
+```powershell
+$env:LOCALAPPDATA = Join-Path $PWD "$checks/manual-profile"
 $env:ANALITIK_UPDATE_TEST_FEED = 'http://127.0.0.1:8765/releases/latest'
-& (Join-Path $PWD 'build/update-old/AnalitikWorkspace/AnalitikWorkspace.exe')
+$env:ANALITIK_UPDATE_TEST_INTERVAL_MS = '3000'
+& (Join-Path $PWD "$checks/old/AnalitikWorkspace/AnalitikWorkspace.exe")
 ```
 
-Сборки с `-UpdateTest` проверяют подпись манифеста и SHA-256 архива и используют только указанный локальный сервер обновлений. Для тега без `v` укажите одинаковый тег в `-ReleaseTag 91.0.2` и в аргументе сервера. В обычной сборке источник обновлений — GitHub, а `-ReleaseTag` должен совпасть с точным опубликованным тегом. По умолчанию это `v<версия>`.
+Для фонового сценария сначала раздавайте `old` с тегом `v91.0.1`, затем остановите источник и начните раздавать `next` на том же порту. С `--fault unknown-size` проверка загрузки показывает полученный объём. После ошибок `disconnect`, `archive` или `signature` запустите источник без сбоя, раскройте сведения и нажмите «Повторить». Используйте тот же тег, который передан упаковщику в `-ReleaseTag` (по умолчанию `v<версия>`).
 
-1. Убедитесь, что экран входа доступен во время загрузки. Раскройте и закройте подробности, проверьте рост процентов и готовность пакета. Завершите приложение через меню в трее и снова запустите исходный файл с тем же профилем. Проверьте, что готовый пакет доступен даже при остановленном сервере обновлений.
-2. В новом профиле проверьте `--fault disconnect`, `--fault archive` и `--fault signature`. После ошибки перезапустите локальный сервер без сбоя и нажмите «Повторить». С `--fault unknown-size` до проверки отображается полученный объём.
-3. Нажмите «Перезапустить для обновления». До нажатия окно показывает 91.0.1, после успешного переключения — 91.0.2. Сверните окно или скройте его в трей на время, превышающее минуту. После возврата ссылка должна оставаться до истечения 60 секунд видимости. Повторный запуск исходного файла открывает 91.0.2 без уведомления. Адрес ссылки заканчивается точным тегом загруженного выпуска, хотя на GitHub тестового выпуска нет.
-4. Для проверки отката создайте копию каталога backend, замените в ней `AnalitikWorkspaceServer.exe` тестовым файлом, который не запускается, и подпишите пакет в новом каталоге тем же тестовым ключом. В чистом профиле дождитесь готовности и перезапустите приложение. Исходное окно 91.0.1 откроется снова, а блок обновления сообщит о сбое запуска.
-5. Для проверки установки из проверенного архива измените распакованный файл в `DesktopReleases/prepared/AnalitikWorkspace` после готовности. Изменение не должно попасть в установленную версию. Измените сам ZIP в `DesktopReleases/prepared` после готовности и проверьте возврат к исходной версии.
+После установки ссылка «Что нового» отображается 60 секунд видимого окна и указывает на точный тег установленного выпуска. Для проверки распаковки из подписанного архива можно изменить файл в подготовленной папке `DesktopReleases/prepared/AnalitikWorkspace` и затем выполнить установку. Приложение извлекает файл из подписанного ZIP. Если изменить сам ZIP после подготовки, клиент оставит установленную версию.

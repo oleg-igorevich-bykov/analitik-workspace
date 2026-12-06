@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta
+from email.message import Message
 from io import BytesIO
 import json
 from pathlib import Path
@@ -5,10 +7,26 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 from server.agent import MAX_TOOL_LIMIT, TOOL_LIMIT, Paused, run
 from server.dialog_export import markdown, pdf
 from server.workplace import Workplace
+
+
+class ModelStream(BytesIO):
+    def __init__(self, feedback_id, packets):
+        super().__init__()
+        self.headers = Message()
+        self.headers["Content-Type"] = "text/event-stream"
+        self.headers["x-vllm-feedback-id"] = feedback_id
+        self.packets = packets
+
+    def __iter__(self):
+        for packet in self.packets:
+            data = packet if isinstance(packet, str) else json.dumps(packet)
+            yield f"data: {data}\n".encode()
+            yield b"\n"
 
 
 class JournalTests(unittest.TestCase):
@@ -30,6 +48,133 @@ class JournalTests(unittest.TestCase):
     @staticmethod
     def tool(call_id):
         return {"id": call_id, "type": "function", "function": {"name": "get_metadata", "arguments": '{"limit":1}'}}
+
+    @staticmethod
+    def model_packet(delta, finish_reason=None):
+        return {"choices": [{"delta": delta, "finish_reason": finish_reason}]}
+
+    def model_attempts(self):
+        turns = self.app.journal.turns("owner", "thread")
+        attempts = [event["data"] for turn in turns for event in turn["events"]
+                    if event["kind"] == "model_request"]
+        rendered = markdown(self.app.thread("thread"), self.context, turns).decode()
+        return attempts, rendered
+
+    def answer_with_provider(self, provider, execute, emit=lambda *_: None, **request):
+        profile = {"url": "https://fixture.invalid/v1", "model": "fixture", "key": "TEST_ONLY_MODEL_KEY"}
+        data = {"thread": "thread", "profile": profile, "question": "Проверка потока", **request}
+        with patch("server.workplace.MCP", side_effect=OSError("offline")), \
+                patch.object(self.app, "toolkit_connection", side_effect=OSError("offline")), \
+                patch("server.agent.http", side_effect=provider), \
+                patch.object(self.app, "export", side_effect=execute):
+            return self.app.answer(data, emit, threading.Event())
+
+    def test_model_stream_allows_299_seconds_between_tool_argument_fragments(self):
+        requests, emitted, executed = [], [], []
+
+        def provider(_url, *, body, timeout, **_kwargs):
+            requests.append(json.loads(body))
+            if len(requests) == 2:
+                return ModelStream("after-tool", [self.model_packet({"content": "Готово."}, "stop"), "[DONE]"])
+
+            def packets():
+                yield self.model_packet({"content": "Проверяю."})
+                yield self.model_packet({"tool_calls": [{"index": 0, "id": "table",
+                    "function": {"name": "create_table", "arguments": '{"title":'}}]})
+                self.assertIn(("text", {"text": "Проверяю."}), emitted)
+                self.assertEqual(executed, [])
+                self.assertGreater(timeout, 299, "Чтение должно выдержать паузу 299 секунд")
+                self.assertEqual(timeout, 300)
+                yield self.model_packet({"tool_calls": [{"index": 0, "function": {"arguments": '"Сводка"}'}}]})
+                yield self.model_packet({}, "tool_calls")
+                yield {"choices": [], "usage": {"prompt_tokens": 125}}
+                yield "[DONE]"
+
+            return ModelStream("tool-stream", packets())
+
+        def execute(_thread, name, args):
+            executed.append((name, args))
+            return {"rows": 2}
+
+        self.assertEqual(self.answer_with_provider(provider, execute, lambda k, p: emitted.append((k, p))), "done")
+        self.assertEqual(executed, [("create_table", {"title": "Сводка"})])
+        self.assertEqual(len(requests), 2)
+        attempts, rendered = self.model_attempts()
+        self.assertEqual([attempt["feedback_id"] for attempt in attempts], ["tool-stream", "after-tool"])
+        self.assertEqual([(attempt["last_fragment"], attempt["finish_reason"], attempt["done"]) for attempt in attempts],
+                         [("tool_calls", "tool_calls", True), ("content", "stop", True)])
+        for attempt in attempts:
+            self.assertEqual(datetime.fromisoformat(attempt["last_sse_at"]).utcoffset(), timedelta(0))
+        for feedback in ("tool-stream", "after-tool"):
+            self.assertEqual(rendered.count(f'"{feedback}"'), 1)
+
+    def test_interrupted_tool_stream_preserves_text_and_diagnostics_without_dispatch(self):
+        emitted = []
+
+        def packets():
+            yield self.model_packet({"content": "Проверка началась."})
+            yield self.model_packet({"reasoning_content": "TEST_ONLY_REASONING"})
+            yield self.model_packet({"tool_calls": [{"index": 0, "id": "unfinished",
+                "function": {"name": "create_table", "arguments": '{"title":"TEST_ONLY_PARTIAL'}}]})
+            raise TimeoutError("model stream timed out")
+
+        def reject_tool(*_):
+            self.fail("Оборванный вызов инструмента исполнен")
+
+        with self.assertRaisesRegex(TimeoutError, "model stream timed out"):
+            self.answer_with_provider(lambda *_args, **_kwargs: ModelStream("cut-stream", packets()),
+                                      reject_tool, lambda k, p: emitted.append((k, p)))
+        thread = self.app.thread("thread")
+        self.assertEqual(thread["phase"], "interrupted")
+        self.assertEqual(thread["messages"][-1]["content"], [{"type": "text", "text": "Проверка началась."}])
+        self.assertIn(("text", {"text": "Проверка началась."}), emitted)
+        active = self.app.journal.active("owner", "thread")
+        self.assertEqual(active["snapshot"]["pending"], [])
+        self.assertNotIn("tool", [event["kind"] for event in self.app.journal.events(active["id"])])
+
+        def resume(_url, **_kwargs):
+            return ModelStream("resumed-stream", [self.model_packet({"content": "Проверка завершена."}, "stop"), "[DONE]"])
+
+        self.assertEqual(self.answer_with_provider(resume, reject_tool, resume=True), "done")
+        attempts, rendered = self.model_attempts()
+        self.assertEqual([attempt["feedback_id"] for attempt in attempts], ["cut-stream", "resumed-stream"])
+        self.assertEqual(attempts[0], {"feedback_id": "cut-stream", "last_sse_at": attempts[0]["last_sse_at"],
+                                      "last_fragment": "tool_calls", "finish_reason": None, "done": False})
+        self.assertEqual(datetime.fromisoformat(attempts[0]["last_sse_at"]).utcoffset(), timedelta(0))
+        for value in ('"cut-stream"', '"resumed-stream"', '"done": false', '"done": true', "Проверка началась."):
+            self.assertIn(value, rendered)
+        for private in ("TEST_ONLY_MODEL_KEY", "TEST_ONLY_REASONING", "TEST_ONLY_PARTIAL"):
+            self.assertNotIn(private, rendered)
+
+    def test_model_retry_records_http_rejection_and_json_answer_as_separate_attempts(self):
+        sent = []
+
+        def provider(url, *, body, **_kwargs):
+            payload = json.loads(body)
+            sent.append(payload)
+            headers = Message()
+            headers["Content-Type"] = "application/json"
+            if "stream_options" in payload:
+                headers["X-VLLM-Feedback-ID"] = "rejected-options"
+                raise HTTPError(url, 400, "Unsupported", headers,
+                                BytesIO(b'{"error": "stream_options unsupported: TEST_ONLY_ERROR_BODY"}'))
+            response = BytesIO(json.dumps({"choices": [{"message": {"role": "assistant", "content": "Готово."},
+                                                        "finish_reason": "stop"}]}).encode())
+            response.headers = headers
+            return response
+
+        self.assertEqual(self.answer_with_provider(provider, lambda *_: self.fail("Модель не вызвала инструмент")), "done")
+        self.assertEqual(len(sent), 2)
+        self.assertIn("stream_options", sent[0])
+        self.assertNotIn("stream_options", sent[1])
+        attempts, rendered = self.model_attempts()
+        self.assertEqual(attempts, [
+            {"feedback_id": "rejected-options", "last_sse_at": None, "last_fragment": None, "finish_reason": None, "done": False},
+            {"feedback_id": None, "last_sse_at": None, "last_fragment": "content", "finish_reason": "stop", "done": False},
+        ])
+        self.assertIn('"rejected-options"', rendered)
+        self.assertIn('"finish_reason": "stop"', rendered)
+        self.assertNotIn("TEST_ONLY_ERROR_BODY", rendered)
 
     def test_pause_reopens_the_same_pending_calls(self):
         turn = self.begin()

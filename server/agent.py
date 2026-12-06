@@ -1,7 +1,9 @@
+from contextlib import contextmanager
 import json
 import re
 import secrets
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from hashlib import sha256
 from http.client import HTTPException
 from urllib.error import HTTPError
@@ -40,7 +42,17 @@ class Completion(dict):
         self.prompt_tokens = prompt_tokens
 
 
+@dataclass
+class ModelRequest:
+    feedback_id: str | None = None
+    last_sse_at: str | None = None
+    last_fragment: str | None = None
+    finish_reason: str | None = None
+    done: bool = False
+
+
 TOOL_LIMIT = MAX_TOOL_LIMIT = 600
+MODEL_READ_TIMEOUT = 300
 REMOTE_TOOLS = {"rlm_projects", "rlm_start", "rlm_help", "rlm_execute", "rlm_end", "get_metadata", "execute_query"}
 SIGNATURE_ERROR = re.compile(r"typeerror: .* (?:missing .* argument|takes .* argument|got multiple values)")
 RESULT_TYPE_ERROR = re.compile(
@@ -93,27 +105,34 @@ def provider_counter(profile):
     return count
 
 
-def open_completion(url, headers, payload):
-    def send(body):
-        return http(url, headers=headers, body=json.dumps(body, ensure_ascii=False).encode(), timeout=100)
-
-    try:
+@contextmanager
+def open_completion(url, headers, payload, observe_attempt):
+    for include_options in (True, False):
+        attempt = ModelRequest()
+        body = payload if include_options else {key: value for key, value in payload.items() if key != "stream_options"}
         try:
-            return send(payload)
-        except HTTPError as error:
-            if error.code not in (400, 422) or b"stream_options" not in error.read(4096).lower():
-                raise
-            error.close()
-            return send({key: value for key, value in payload.items() if key != "stream_options"})
-    except HTTPError as error:
-        status = error.code
-        error.close()
-        reasons = {
-            401: "Проверьте ключ API.", 403: "Проверьте права доступа к модели.",
-            404: "Проверьте URL API и имя модели.", 429: "Провайдер ограничил частоту запросов."
-        }
-        note = reasons.get(status, "Провайдер отклонил запрос к модели.")
-        raise ValueError(f"HTTP {status}. {note}") from None
+            try:
+                response = http(url, headers=headers, body=json.dumps(body, ensure_ascii=False).encode(),
+                                timeout=MODEL_READ_TIMEOUT)
+            except HTTPError as error:
+                with error:
+                    if error.headers is not None:
+                        attempt.feedback_id = error.headers.get("X-VLLM-Feedback-ID")
+                    status = error.code
+                    if include_options and status in (400, 422) and b"stream_options" in error.read(4096).lower():
+                        continue
+                reasons = {
+                    401: "Проверьте ключ API.", 403: "Проверьте права доступа к модели.",
+                    404: "Проверьте URL API и имя модели.", 429: "Провайдер ограничил частоту запросов."
+                }
+                note = reasons.get(status, "Провайдер отклонил запрос к модели.")
+                raise ValueError(f"HTTP {status}. {note}") from None
+            with response:
+                attempt.feedback_id = response.headers.get("X-VLLM-Feedback-ID")
+                yield response, attempt
+            return
+        finally:
+            observe_attempt(asdict(attempt))
 
 
 def check_packet(packet):
@@ -139,16 +158,15 @@ def usage_tokens(packet):
     return value if type(value) is int and value > 0 else None
 
 
-def completion(profile, messages, tools, cancelled, delta):
+def completion(profile, messages, tools, cancelled, delta, observe_attempt=lambda *_: None):
     url = completion_address(profile)
     reserve = context_profile(profile)["response_reserve"]
     payload = {"model": profile["model"], "messages": messages, "tools": tools, "stream": True,
                "max_tokens": reserve, "stream_options": {"include_usage": True}}
     answer = {"role": "assistant", "content": None}
     calls = {}
-    ended = False
     prompt_tokens = None
-    with open_completion(url, request_headers(profile), payload) as response:
+    with open_completion(url, request_headers(profile), payload, observe_attempt) as (response, attempt):
         if cancelled.is_set():
             raise InterruptedError()
         if response.headers.get_content_type() == "application/json":
@@ -156,12 +174,19 @@ def completion(profile, messages, tools, cancelled, delta):
             check_packet(packet)
             choice = packet["choices"][0]
             message = choice["message"]
+            attempt.finish_reason = choice.get("finish_reason") or None
+            for key in ("content", "reasoning_content", "tool_calls"):
+                if message.get(key):
+                    attempt.last_fragment = key
             delta(message.get("content") or "")
             return Completion(message, usage_tokens(packet))
         for line in events(response):
+            attempt.last_sse_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+            if line == "[DONE]":
+                attempt.done = True
             if cancelled.is_set():
                 raise InterruptedError()
-            if line == "[DONE]":
+            if attempt.done:
                 break
             packet = json.loads(line)
             check_packet(packet)
@@ -169,14 +194,17 @@ def completion(profile, messages, tools, cancelled, delta):
             if not packet.get("choices"):
                 continue
             choice = packet["choices"][0]
-            ended = ended or bool(choice.get("finish_reason"))
-            part = choice["delta"]
+            if reason := choice.get("finish_reason"):
+                attempt.finish_reason = reason
+            part = choice.get("delta") or {}
             for key in ("content", "reasoning_content"):
                 if text := part.get(key):
+                    attempt.last_fragment = key
                     answer[key] = (answer.get(key) or "") + text
                     if key == "content":
                         delta(text)
-            for call in part.get("tool_calls", []):
+            for call in part.get("tool_calls") or ():
+                attempt.last_fragment = "tool_calls"
                 entry = calls.setdefault(call["index"], {"id": "", "type": "function",
                                                             "function": {"name": "", "arguments": ""}})
                 if call.get("id"):
@@ -186,8 +214,8 @@ def completion(profile, messages, tools, cancelled, delta):
                         entry["function"][key] += chunk
                 if call.get("extra_content"):
                     entry["extra_content"] = call["extra_content"]
-    if not ended:
-        raise ValueError("Модель закрыла поток до завершения ответа.")
+        if not attempt.finish_reason:
+            raise ValueError("Модель закрыла поток до завершения ответа.")
     if calls:
         answer["tool_calls"] = [entry for _, entry in sorted(calls.items())]
     return Completion(answer, prompt_tokens)
@@ -356,7 +384,8 @@ def run(profile, messages, tools, execute, emit, cancelled, *,
             if cancelled.is_set():
                 raise InterruptedError()
             stream = ReplyStream(lambda text: emit("text", {"text": text}))
-            answer = completion(profile, [*context.prefix, *messages], tools, cancelled, stream.write)
+            answer = completion(profile, [*context.prefix, *messages], tools, cancelled, stream.write,
+                                lambda details: checkpoint("model_request", details))
             if actual := getattr(answer, "prompt_tokens", None):
                 context_event({**usage, "input": actual, "source": "provider"})
             calls = answer.get("tool_calls") or []

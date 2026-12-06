@@ -11,7 +11,8 @@ from .journal import dump
 SECRET_KEYS = {"authorization", "cookie", "set_cookie", "password", "one_c_password", "api_key",
                "access_token", "refresh_token", "bearer_token", "session_id", "mcp_session_id"}
 LABELS = {"tool": "Вызов инструмента", "dispatch": "Отправленные параметры", "mcp_response": "Ответ MCP",
-          "result": "Результат", "cleanup": "Закрытие сеанса", "status": "Состояние", "model": "Шаг модели"}
+          "result": "Результат", "cleanup": "Закрытие сеанса", "status": "Состояние", "model": "Шаг модели",
+          "model_request": "Запрос к модели"}
 LABELS.update(write_proposal="Предложение записи в 1С", write_decision="Решение аналитика",
               write_result="Результат записи в 1С", write_inspection="Проверка текущих данных в 1С",
               write_inspection_closed="Завершение проверки аналитиком", write_proposal_replaced="Замена предложения",

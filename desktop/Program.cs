@@ -42,19 +42,78 @@ internal static class Program
 #endif
     }
 
+    internal static int UpdateCheckInterval()
+    {
+#if UPDATE_TEST
+        int interval;
+        if (int.TryParse(Environment.GetEnvironmentVariable("ANALITIK_UPDATE_TEST_INTERVAL_MS"), out interval) &&
+            interval >= 1000 && interval <= 300000) return interval;
+#endif
+        return 30 * 60 * 1000;
+    }
+
+    private static bool Acquire(Mutex mutex, int timeout = 0)
+    {
+        try { return mutex.WaitOne(timeout); }
+        catch (AbandonedMutexException) { return true; }
+    }
+
     [STAThread]
     private static void Main(string[] args)
     {
-        if (DesktopUpdate.RunHandoff(args) || DesktopUpdate.Redirect(args)) return;
-        bool first;
         string group = InstanceSuffix();
         using (var activate = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\AnalitikWorkspace.Activate" + group))
-        using (var mutex = new Mutex(true, @"Local\AnalitikWorkspace.Desktop" + group, out first))
+        using (var instance = new Mutex(false, @"Local\AnalitikWorkspace.Desktop" + group))
+        using (var updateGate = new Mutex(false, @"Local\AnalitikWorkspace.Update" + group))
         {
-            if (!first) { activate.Set(); return; }
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
-            using (var app = new DesktopWindow(activate, args)) Application.Run(app);
+            if (args.Length != 0 && args[0] == "--handoff")
+            {
+                if (!Acquire(updateGate, 35000)) return;
+                bool fallback;
+                try { fallback = DesktopUpdate.HandoffNeedsFallback(args); }
+                finally { updateGate.ReleaseMutex(); }
+                if (fallback) DesktopUpdate.OpenPrevious();
+                return;
+            }
+            if (DesktopUpdate.Redirect(args)) return;
+            bool candidate = DesktopUpdate.IsCandidate(args);
+            bool ownsGate = !candidate && Acquire(updateGate);
+            if (!candidate && !ownsGate) { activate.Set(); return; }
+            bool ownsInstance = false;
+            try
+            {
+                ownsInstance = Acquire(instance);
+                if (!ownsInstance) { activate.Set(); return; }
+                DesktopUpdate.Snapshot startupUpdate = null;
+                if (args.Length == 0)
+                {
+                    startupUpdate = DesktopUpdate.Check(null, CancellationToken.None, false).GetAwaiter().GetResult();
+                    if (startupUpdate.status == "ready")
+                    {
+                        // Keep ordinary launches out while the candidate takes over the desktop mutex.
+                        instance.ReleaseMutex();
+                        ownsInstance = false;
+                        if (DesktopUpdate.Install(startupUpdate.Tag, Guid.NewGuid().ToString("N"))) return;
+                        ownsInstance = Acquire(instance, 5000);
+                        if (!ownsInstance) return;
+                        startupUpdate = DesktopUpdate.LastFailure();
+                    }
+                }
+                else if (args[0] == "--skip-update") startupUpdate = DesktopUpdate.LastFailure();
+                if (ownsGate)
+                {
+                    updateGate.ReleaseMutex();
+                    ownsGate = false;
+                }
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                using (var app = new DesktopWindow(activate, args, startupUpdate)) Application.Run(app);
+            }
+            finally
+            {
+                if (ownsInstance) instance.ReleaseMutex();
+                if (ownsGate) updateGate.ReleaseMutex();
+            }
         }
     }
 }
@@ -74,6 +133,7 @@ internal sealed class DesktopWindow : Form
     private readonly CancellationTokenSource lifetime = new CancellationTokenSource();
     private readonly JavaScriptSerializer json = new JavaScriptSerializer();
     private readonly System.Windows.Forms.Timer updateTimer = new System.Windows.Forms.Timer { Interval = 250 };
+    private readonly System.Windows.Forms.Timer checkTimer = new System.Windows.Forms.Timer { Interval = Program.UpdateCheckInterval() };
     private readonly Stopwatch noticeTime = new Stopwatch();
     private readonly string[] arguments;
     private DesktopUpdate.Snapshot update = new DesktopUpdate.Snapshot("none");
@@ -91,9 +151,10 @@ internal sealed class DesktopWindow : Form
     private bool closing;
     private bool resourcesDisposed;
 
-    public DesktopWindow(EventWaitHandle activate, string[] args)
+    public DesktopWindow(EventWaitHandle activate, string[] args, DesktopUpdate.Snapshot startupUpdate)
     {
         arguments = args;
+        if (startupUpdate != null) update = startupUpdate;
         Text = "Аналитик 1С " + Program.Version;
         Width = 1250;
         Height = 880;
@@ -117,6 +178,7 @@ internal sealed class DesktopWindow : Form
             (sender, timedOut) => { if (!IsDisposed) BeginInvoke((Action)OpenWindow); }, null, -1, false);
         Shown += async (sender, e) => await Start();
         updateTimer.Tick += (sender, e) => OnUpdateTick();
+        checkTimer.Tick += (sender, e) => CheckForUpdate(false);
         VisibleChanged += (sender, e) => TrackNoticeTime();
         Resize += (sender, e) => TrackNoticeTime();
         FormClosing += (sender, e) => {
@@ -195,7 +257,7 @@ internal sealed class DesktopWindow : Form
                 if (!IsDisposed) BeginInvoke((Action)(() => { if (!restarting) Exit(); }));
             };
             if (server.HasExited) Exit();
-            else if (!DesktopUpdate.IsCandidate(arguments)) CheckForUpdate(false);
+            else if (!DesktopUpdate.IsCandidate(arguments)) checkTimer.Start();
         }
         catch (Exception error) { startupError = error; }
         finally { File.Delete(ready); }
@@ -256,7 +318,7 @@ internal sealed class DesktopWindow : Form
         }
         if (message == "desktop-update:retry" && update.status == "error" && !restarting)
             CheckForUpdate(true);
-        if (message == "desktop-update:restart" && update.status == "ready" && installedNotice == null && !restarting)
+        if (message == "desktop-update:restart" && update.status == "ready" && !restarting)
             RestartForUpdate();
         if (message == "desktop-update:release-notes" && installedNotice != null)
         {
@@ -274,7 +336,7 @@ internal sealed class DesktopWindow : Form
             candidateReported = true;
             candidateTag = DesktopUpdate.CandidateTag(arguments);
             if (candidateTag != null) updateTimer.Start();
-            else CheckForUpdate(false);
+            else checkTimer.Start();
         }
         catch (Exception error)
         {
@@ -291,7 +353,7 @@ internal sealed class DesktopWindow : Form
             candidateTag = null;
             PublishUpdate();
             TrackNoticeTime();
-            CheckForUpdate(false);
+            checkTimer.Start();
         }
         if (noticeTime.Elapsed < TimeSpan.FromSeconds(60)) return;
         installedNotice = null;
@@ -310,12 +372,16 @@ internal sealed class DesktopWindow : Form
     private void PublishUpdate()
     {
         if (updateListenerReady && !closing && !resourcesDisposed)
-            browser.CoreWebView2.PostWebMessageAsJson(json.Serialize(installedNotice ?? restartStatus ?? update));
+        {
+            var snapshot = restartStatus ?? update;
+            if (snapshot.status == "none" && installedNotice != null) snapshot = installedNotice;
+            browser.CoreWebView2.PostWebMessageAsJson(json.Serialize(snapshot));
+        }
     }
 
     private async void CheckForUpdate(bool retry)
     {
-        if (updateRunning || closing) return;
+        if (updateRunning || restarting || closing || (!retry && update.status == "ready")) return;
         updateRunning = true;
         restartStatus = null;
         if (retry)
@@ -341,6 +407,7 @@ internal sealed class DesktopWindow : Form
         Show();
         if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
         Activate();
+        PublishUpdate();
     }
 
     private async Task Quit()
@@ -447,6 +514,7 @@ internal sealed class DesktopWindow : Form
             resourcesDisposed = true;
             lifetime.Cancel();
             updateTimer.Dispose();
+            checkTimer.Dispose();
             activation.Unregister(null);
             tray.Visible = false;
             tray.ContextMenuStrip.Dispose();

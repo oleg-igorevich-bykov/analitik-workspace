@@ -64,6 +64,11 @@ export function DesktopUpdate({update, expanded, setExpanded, busy}) {
       aria-controls="desktop-update-details" onClick={() => setExpanded(!expanded)}>
       <span role="status">{label}</span><Icon name="chevron-down" />
     </button>
+    {status === "ready" && <div className="update-actions">
+      <button type="button" className="primary" disabled={busy} onClick={() => send("restart")}>
+        Перезапустить для обновления
+      </button>
+    </div>}
     <div id="desktop-update-details" className="update-details" hidden={!expanded}>
       {version && <p>Версия {version}</p>}
       {showProgress && <>
@@ -76,9 +81,6 @@ export function DesktopUpdate({update, expanded, setExpanded, busy}) {
       {message && <p role="status">{message}</p>}
       {status === "ready" && busy && !message && <p>Перезапустите приложение после завершения текущей операции.</p>}
       <div className="update-actions">
-        {status === "ready" && <button type="button" className="primary" disabled={busy} onClick={() => send("restart")}>
-          Перезапустить для обновления
-        </button>}
         {status === "error" && <button type="button" onClick={() => send("retry")}>Повторить</button>}
         <button type="button" onClick={() => {setExpanded(false);statusButton.current?.focus();}}>Закрыть</button>
       </div>

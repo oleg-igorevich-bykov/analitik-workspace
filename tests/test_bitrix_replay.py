@@ -70,7 +70,7 @@ def replay(steps, envelopes, *, window=65536):
             raise HTTPError(client.url, response, responses[response], None, None)
         return response
 
-    def completion(_profile, messages, tools, _cancelled, _delta):
+    def completion(_profile, messages, tools, _cancelled, _delta, _observe_attempt=None):
         requests.append((messages, tools))
         if batch := next(provider_steps, None):
             if isinstance(batch, dict):

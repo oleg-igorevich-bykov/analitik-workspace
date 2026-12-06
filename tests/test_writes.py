@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -364,6 +365,51 @@ class WriteTests(unittest.TestCase):
                 self.assertEqual(self.tool_names(), ["preview_change"])
                 with decide(server.address) as response:
                     self.assertEqual(json.load(response)["status"], "applied")
+            finally:
+                server.shutdown()
+                worker.join()
+
+    def test_restart_waits_for_confirmed_write_to_finish(self):
+        card = self.propose()
+        apply_started = threading.Event()
+        finish_apply = threading.Event()
+        execute_change = self.kit.execute_change
+
+        def apply(command, params):
+            if command == "apply_change":
+                apply_started.set()
+                if not finish_apply.wait(5):
+                    raise TimeoutError("The test did not release the write")
+            return execute_change(command, params)
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            server.address = f"http://127.0.0.1:{server.server_port}"
+            server.app, server.secret = self.app, "test-window-secret"
+            worker = threading.Thread(target=server.serve_forever)
+            worker.start()
+
+            def post(route, payload):
+                request = Request(server.address + "/api/" + route, data=json.dumps(payload).encode(),
+                                  headers={"X-Workspace": server.secret, "Origin": server.address,
+                                           "Content-Type": "application/json"})
+                with urlopen(request, timeout=6) as response:
+                    return json.load(response)
+
+            try:
+                with patch.object(self.kit, "execute_change", side_effect=apply), ThreadPoolExecutor() as pool:
+                    confirmed = pool.submit(post, "write/decision", {"thread": "thread", "id": card["id"],
+                                                                    "decision": "confirm"})
+                    try:
+                        self.assertTrue(apply_started.wait(3), "The confirmed write never reached the 1C adapter")
+                        with self.assertRaises(HTTPError) as busy:
+                            post("update/restart", {})
+                        self.assertEqual(busy.exception.code, 409)
+                    finally:
+                        finish_apply.set()
+                    self.assertEqual(confirmed.result(6)["status"], "applied")
+                    self.assertEqual(self.tool_names(), ["preview_change", "apply_change"])
+                self.assertEqual(post("update/restart", {}), {"ok": True})
+                self.assertEqual(post("update/cancel", {}), {"ok": True})
             finally:
                 server.shutdown()
                 worker.join()

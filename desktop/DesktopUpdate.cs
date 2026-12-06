@@ -142,6 +142,7 @@ internal static class DesktopUpdate
 
     private static string Prepared { get { return Path.Combine(Versions, "prepared"); } }
     private static string Marker(string transaction) { return Path.Combine(Versions, transaction + ".ready"); }
+    private static string Failure { get { return Path.Combine(Prepared, "failed"); } }
 
     private static Manifest VerifyManifest(byte[] content, byte[] signature, Version version)
     {
@@ -212,7 +213,7 @@ internal static class DesktopUpdate
             long? total = response.Content.Headers.ContentLength;
             long received = 0;
             var elapsed = Stopwatch.StartNew();
-            progress.Report(new Snapshot("downloading", tag, received, total, total > 0 ? (int?)0 : null));
+            Report(progress, new Snapshot("downloading", tag, received, total, total > 0 ? (int?)0 : null));
             using (var inactivity = CancellationTokenSource.CreateLinkedTokenSource(cancellation))
             using (inactivity.Token.Register(response.Dispose))
             using (var input = await response.Content.ReadAsStreamAsync())
@@ -228,21 +229,56 @@ internal static class DesktopUpdate
                     received += count;
                     if (elapsed.ElapsedMilliseconds < 150) continue;
                     int? percent = total > 0 ? (int?)Math.Min(99, received * 100L / total.Value) : null;
-                    progress.Report(new Snapshot("downloading", tag, received, total, percent));
+                    Report(progress, new Snapshot("downloading", tag, received, total, percent));
                     elapsed.Restart();
                 }
             }
             if (total.HasValue && received != total.Value)
                 throw new InvalidDataException("Загрузка архива прервалась до получения всех данных.");
-            progress.Report(new Snapshot("verifying", tag, received, total, 100));
+            Report(progress, new Snapshot("verifying", tag, received, total, 100));
         }
     }
 
-    internal static async Task Check(IProgress<Snapshot> progress, CancellationToken cancellation, bool retry)
+    private static Snapshot Report(IProgress<Snapshot> progress, Snapshot snapshot)
     {
-        if (!File.Exists(CurrentKey)) return;
+        if (progress != null) progress.Report(snapshot);
+        return snapshot;
+    }
+
+    private static Snapshot FailedPrepared(string tag)
+    {
+        return File.Exists(Failure) ? new Snapshot("error", tag, message: File.ReadAllText(Failure)) : null;
+    }
+
+    internal static Snapshot LastFailure()
+    {
+        try
+        {
+            if (File.Exists(Failure))
+            {
+                string tag = File.ReadAllText(Path.Combine(Prepared, "tag.txt")).Trim();
+                if (TagVersion(tag) > ReadVersion(Program.Root)) return FailedPrepared(tag);
+            }
+        }
+        catch (IOException error) { Trace.WriteLine(error); }
+        catch (UnauthorizedAccessException error) { Trace.WriteLine(error); }
+        catch (FormatException error) { Trace.WriteLine(error); }
+        return null;
+    }
+
+    private static void MarkFailed(string message)
+    {
+        try { File.WriteAllText(Failure, message); }
+        catch (IOException error) { Trace.WriteLine(error); }
+        catch (UnauthorizedAccessException error) { Trace.WriteLine(error); }
+    }
+
+    internal static async Task<Snapshot> Check(IProgress<Snapshot> progress, CancellationToken cancellation, bool retry)
+    {
+        if (!File.Exists(CurrentKey)) return new Snapshot("none");
         string tag = null;
         string staging = null;
+        Snapshot failed = null;
         try
         {
             var current = ReadVersion(Program.Root);
@@ -253,15 +289,18 @@ internal static class DesktopUpdate
                 if (TagVersion(tag) <= current) { Directory.Delete(Prepared, true); tag = null; }
                 else
                 {
-                    string failure = Path.Combine(Prepared, "failed");
-                    if (File.Exists(failure))
+                    failed = FailedPrepared(tag);
+                    if (failed == null)
                     {
-                        progress.Report(new Snapshot("error", tag, message: File.ReadAllText(failure)));
-                        return;
+                        try { ValidatePrepared(tag); }
+                        catch (Exception error)
+                        {
+                            Trace.WriteLine(error);
+                            MarkFailed(error.Message);
+                            return Report(progress, new Snapshot("error", tag, message: error.Message));
+                        }
+                        return Report(progress, new Snapshot("ready", tag, percent: 100));
                     }
-                    ValidatePrepared(tag);
-                    progress.Report(new Snapshot("ready", tag, percent: 100));
-                    return;
                 }
             }
             var feed = ReleaseFeed();
@@ -279,13 +318,11 @@ internal static class DesktopUpdate
                     var release = new JavaScriptSerializer().Deserialize<Release>(
                         Encoding.UTF8.GetString(await Fetch(http, feed, cancellation)));
                     var next = TagVersion(release.tag_name);
-                    if (release.draft || release.prerelease || next == null || next <= current)
-                    {
-                        progress.Report(new Snapshot("none"));
-                        return;
-                    }
+                    if (release.draft || release.prerelease || next == null || next <= current ||
+                        (failed != null && next <= TagVersion(failed.Tag)))
+                        return Report(progress, failed ?? new Snapshot("none"));
                     tag = release.tag_name;
-                    progress.Report(new Snapshot("available", tag, percent: 0));
+                    Report(progress, new Snapshot("available", tag, percent: 0));
                     var content = await Fetch(http, AssetUrl(feed, release, "manifest.json"), cancellation);
                     var signature = await Fetch(http, AssetUrl(feed, release, "manifest.sig"), cancellation);
                     var manifest = VerifyManifest(content, signature, next);
@@ -300,21 +337,21 @@ internal static class DesktopUpdate
                     File.WriteAllBytes(Path.Combine(staging, "manifest.sig"), signature);
                     File.WriteAllText(Path.Combine(staging, "tag.txt"), tag);
                     cancellation.ThrowIfCancellationRequested();
+                    if (failed != null) Directory.Delete(Prepared, true);
                     Directory.Move(staging, Prepared);
                     staging = null;
-                    progress.Report(new Snapshot("ready", tag, percent: 100));
+                    return Report(progress, new Snapshot("ready", tag, percent: 100));
                 }
             }
         }
         catch (Exception error)
         {
             Trace.WriteLine(error);
-            if (!cancellation.IsCancellationRequested)
-            {
-                string reason = error is InvalidDataException ? error.Message :
-                    "Проверьте подключение и доступ к файлам обновления. " + error.Message;
-                progress.Report(new Snapshot("error", TagVersion(tag) == null ? null : tag, message: reason));
-            }
+            cancellation.ThrowIfCancellationRequested();
+            if (failed != null && failed.Tag == tag) return Report(progress, failed);
+            string reason = error is InvalidDataException ? error.Message :
+                "Проверьте подключение и доступ к файлам обновления. " + error.Message;
+            return Report(progress, new Snapshot("error", TagVersion(tag) == null ? null : tag, message: reason));
         }
         finally
         {
@@ -363,22 +400,32 @@ internal static class DesktopUpdate
         else File.Move(pending, Active);
     }
 
-    internal static bool RunHandoff(string[] args)
+    internal static bool HandoffNeedsFallback(string[] args)
     {
         if (args.Length != 4 || args[0] != "--handoff") return false;
         int oldPid;
         Guid transaction;
         var version = TagVersion(args[2]);
         if (!int.TryParse(args[1], out oldPid) || oldPid <= 0 || version == null ||
-            !Guid.TryParseExact(args[3], "N", out transaction)) return true;
+            !Guid.TryParseExact(args[3], "N", out transaction)) return false;
         try
         {
             using (var old = Process.GetProcessById(oldPid))
-                if (!old.WaitForExit(35000)) return true;
+                if (!old.WaitForExit(35000)) return false;
         }
         catch (ArgumentException) { }
+        return !Install(args[2], args[3]);
+    }
 
-        string marker = Marker(args[3]);
+    internal static void OpenPrevious()
+    {
+        using (Start(Path.Combine(Program.Root, Exe), "--skip-update")) { }
+    }
+
+    internal static bool Install(string tag, string transaction)
+    {
+        var version = TagVersion(tag);
+        string marker = Marker(transaction);
         string target = Path.Combine(Versions, version.ToString());
         string extraction = Path.Combine(Versions, Path.GetRandomFileName());
         Process candidate = null;
@@ -386,13 +433,13 @@ internal static class DesktopUpdate
         string failure = "Новая версия не запустилась. Возвращена предыдущая версия.";
         try
         {
-            if (version <= ReadVersion(Program.Root) || IsActivated(args[2]))
+            if (version <= ReadVersion(Program.Root) || IsActivated(tag))
                 throw new InvalidOperationException("Подготовленная версия больше не является обновлением.");
             Directory.CreateDirectory(extraction);
-            string payload = ValidatePrepared(args[2], extraction);
+            string payload = ValidatePrepared(tag, extraction);
             if (Directory.Exists(target)) Directory.Delete(target, true);
             Directory.Move(payload, target);
-            candidate = Start(Path.Combine(target, Exe), "--candidate " + args[2] + " " + args[3]);
+            candidate = Start(Path.Combine(target, Exe), "--candidate " + tag + " " + transaction);
             var deadline = Stopwatch.StartNew();
             while (!candidate.HasExited && deadline.Elapsed < TimeSpan.FromMinutes(3) && !File.Exists(marker))
                 Thread.Sleep(200);
@@ -430,12 +477,7 @@ internal static class DesktopUpdate
             catch (IOException error) { Trace.WriteLine(error); }
             catch (UnauthorizedAccessException error) { Trace.WriteLine(error); }
         }
-        if (!activated)
-        {
-            try { File.WriteAllText(Path.Combine(Prepared, "failed"), failure); }
-            catch (IOException error) { Trace.WriteLine(error); }
-            using (Start(Path.Combine(Program.Root, Exe), "--skip-update")) { }
-        }
-        return true;
+        if (!activated) MarkFailed(failure);
+        return activated;
     }
 }
