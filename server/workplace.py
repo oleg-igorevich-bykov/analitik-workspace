@@ -27,6 +27,7 @@ from .model_limits import profile_diagnostics
 from .prompts import DEFAULT_PROMPT, REQUIRED_PROMPT, task_hints
 from .session import ActiveSession, restore_login, save_login
 from .toolkit import Toolkit
+from .tool_reports import TurnToolResults
 from .writes import PROPOSE, TOOL as WRITE_TOOL, WAITING as WRITE_WAITING, Writes
 
 INDEX = {"rlm_projects", "rlm_start", "rlm_help", "rlm_execute", "rlm_end"}
@@ -690,10 +691,12 @@ class Workplace:
         ]
         rlm = snapshot.get("rlm")
         failed_calls = snapshot.get("failed_calls")
+        tool_results = None
         if resumed:
             directive.append("Продолжи незавершённый ответ по сохранённым результатам. "
                              "Если результат вызова неизвестен, сначала проверь его состояние.")
             events = self.journal.events(turn)
+            tool_results = TurnToolResults(events)
             failed_calls = restore_failed_calls(failed_calls, events)
             if "rlm" not in snapshot:
                 rlm = previous_rlm_session(events)
@@ -867,7 +870,7 @@ class Workplace:
                 profile, messages, tools, execute, track, cancelled, limit=self.tool_limit,
                 pending=snapshot["pending"], prepare=prepare, save=save, resume_tools=(PROPOSE,),
                 preference=preference, question=question, context_stalled=snapshot.get("context_stalled"),
-                failed_calls=failed_calls)
+                failed_calls=failed_calls, tool_results=tool_results, tool_correction=snapshot.get("tool_correction"))
             if index is not None and rlm and rlm["session_id"]:
                 close_rlm(rlm["session_id"])
             return output

@@ -73,6 +73,11 @@ def replay(steps, envelopes, *, window=65536):
     def completion(_profile, messages, tools, _cancelled, _delta):
         requests.append((messages, tools))
         if batch := next(provider_steps, None):
+            if isinstance(batch, dict):
+                text = batch.get("content") or ""
+                for i in range(0, len(text), 7):
+                    _delta(text[i:i + 7])
+                return batch
             return {"role": "assistant", "tool_calls": batch}
         return {"role": "assistant", "content": "Воспроизведение вызовов завершено."}
 
@@ -194,6 +199,77 @@ def replay_journal(path, window):
 
 
 class BitrixReplayTests(unittest.TestCase):
+    def test_other_reported_errors_are_checked_against_the_specific_call(self):
+        for name, args, report_fields in (
+                ("get_metadata", {"name_mask": "Мастер"}, {"type": "access_denied", "error": "invented"}),
+                ("execute_query", {"query": "ВЫБРАТЬ 1 КАК Номер"}, {"success": False, "message": "invented"})):
+            with self.subTest(name=name):
+                step = completion_call("read", name, args)
+                report = {"tool_name": name, "tool_call_id": "read", **report_fields}
+                status, requests, emitted, calls, _, _ = replay(
+                    [[step], {"role": "assistant", "content": json.dumps(report)}],
+                    [(name, envelope({"data": []}))])
+                self.assertEqual(status, "done")
+                self.assertEqual(len(requests), 3)
+                self.assertEqual([tool for tool, _ in calls], [name])
+                self.assertIn(f"{name} завершился успешно", requests[-1][0][0]["content"])
+                self.assertNotIn("invented", "".join(p["text"] for k, p in emitted if k == "text"))
+
+    def test_reported_start_failure_after_success_continues_from_found_method(self):
+        error = json.dumps({"type": "tool_execution_failed", "error": "No such module: ExampleModule",
+                            "tool_name": "rlm_start", "execution_time_ms": 42582})
+        start = completion_call("open", "rlm_start", {})
+        search = completion_call("search", "rlm_execute", {"code": "search_methods('Мастер')"})
+        read = completion_call("read", "rlm_execute", {"code": "read_procedure(path, method)"})
+        steps = [[start], [search], {"role": "assistant", "content": " " + error}, [read]]
+        status, requests, emitted, calls, events, _ = replay(steps, [
+            ("rlm_start", envelope({"session_id": "fixture"})),
+            ("rlm_execute", envelope({"stdout": "Справочник.НайденныйМетод"})),
+            ("rlm_execute", envelope({"stdout": "Код процедуры"}))])
+        self.assertEqual(status, "done")
+        self.assertEqual([name for name, _ in calls], ["rlm_start", "rlm_execute", "rlm_execute", "rlm_end"])
+        retry = requests[3][0]
+        self.assertIn("успешно", retry[0]["content"])
+        self.assertIn("НайденныйМетод", received(retry, "search")["stdout"])
+        self.assertNotIn("ExampleModule", json.dumps(retry, ensure_ascii=False))
+        self.assertNotIn("ExampleModule", "".join(p["text"] for k, p in emitted if k == "text"))
+        self.assertTrue(any(e["kind"] == "model" and e["data"].get("unconfirmed_tool_error") == "rlm_start"
+                            for e in events))
+
+    def test_verified_failure_uses_actual_error(self):
+        start = completion_call("open", "rlm_start", {})
+        error = json.dumps({"type": "tool_execution_failed", "error": "invented", "tool_name": "rlm_start"})
+        status, requests, emitted, _, _, _ = replay(
+            [[start], {"role": "assistant", "content": error}],
+            [("rlm_start", envelope({"error": "index offline"}, failed=True))])
+        self.assertEqual((status, len(requests)), ("done", 2))
+        text = "".join(p["text"] for k, p in emitted if k == "text")
+        self.assertIn("index offline", text)
+        self.assertNotIn("invented", text)
+
+    def test_unexecuted_tool_report_retries_once_then_pauses(self):
+        error = {"role": "assistant", "content": '```json\n{"type":"tool_execution_failed",'
+                 '"tool_name":"rlm_start","error":"invented"}\n```'}
+        status, requests, emitted, calls, _, _ = replay([error, error], [])
+        self.assertEqual((status, len(requests), calls), ("paused", 2, []))
+        self.assertNotIn("invented", "".join(p["text"] for k, p in emitted if k == "text"))
+
+    def test_report_accompanying_real_tool_call_keeps_the_call(self):
+        error = '{"type":"tool_execution_failed","tool_name":"rlm_start","error":"invented"}'
+        step = {"role": "assistant", "content": error,
+                "tool_calls": [completion_call("open", "rlm_start", {})]}
+        status, requests, emitted, calls, _, _ = replay([step], [("rlm_start", envelope({"session_id": "fixture"}))])
+        self.assertEqual((status, len(requests)), ("done", 2))
+        self.assertEqual([name for name, _ in calls], ["rlm_start", "rlm_end"])
+        self.assertNotIn("invented", json.dumps(requests[-1], ensure_ascii=False))
+        self.assertNotIn("invented", "".join(p["text"] for k, p in emitted if k == "text"))
+
+    def test_ordinary_json_answer_is_preserved(self):
+        content = '```json\n{"example":{"type":"tool_execution_failed","tool_name":"rlm_start","error":"example"}}\n```'
+        status, requests, emitted, _, _, _ = replay([{"role": "assistant", "content": content}], [])
+        self.assertEqual((status, len(requests)), ("done", 1))
+        self.assertEqual("".join(p["text"] for k, p in emitted if k == "text"), content)
+
     def test_reports_sandbox_help_and_module_errors(self):
         start = completion_call("start", "rlm_start", {})
         denied = [

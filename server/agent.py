@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 from .context_window import CONTEXT_DEFAULTS, ContextWindow, context_profile, preview_result
 from .http import events, http, json_http
 from .mcp import MCPToolError, error_message, execution_limit_exceeded, transport_error_kind
+from .tool_reports import ReplyStream, TurnToolResults, reported_failure
 
 PRESETS = {
     "custom": {"name": "Свой сервер", "url": "http://127.0.0.1:11434/v1", "model": ""},
@@ -311,7 +312,8 @@ def tool_feedback(name, result, error):
 
 def run(profile, messages, tools, execute, emit, cancelled, *,
         limit=TOOL_LIMIT, pending=None, save=lambda *_: None, prepare=lambda *_: None, resume_tools=(),
-        preference=None, question="", context_stalled=None, failed_calls=None):
+        preference=None, question="", context_stalled=None, failed_calls=None, tool_results=None,
+        tool_correction=None):
     system = messages[0] if messages and messages[0]["role"] == "system" else None
     messages = list(messages[1:] if system else messages)
     prefix = [message for message in (system, preference) if message is not None]
@@ -320,11 +322,13 @@ def run(profile, messages, tools, execute, emit, cancelled, *,
         context.stalled = context_stalled.get("fingerprint")
     pending = list(pending or [])
     failed_calls = dict(failed_calls or {})
+    if tool_results is None:
+        tool_results = TurnToolResults()
     count = 0
 
     def checkpoint(kind, payload, finished=False):
         save(kind, payload, {"messages": messages, "pending": pending, "finished": finished,
-                             "failed_calls": failed_calls,
+                             "failed_calls": failed_calls, "tool_correction": tool_correction,
                              "context_stalled": {"profile": context.profile, "fingerprint": context.stalled}})
 
     def context_event(usage):
@@ -335,6 +339,13 @@ def run(profile, messages, tools, execute, emit, cancelled, *,
         if cancelled.is_set():
             raise InterruptedError()
         if not pending:
+            if tool_correction:
+                instruction = (tool_correction + " Продолжи исследование по фактическим результатам инструментов. "
+                               "Используй уже найденные данные для следующего шага.")
+                rules = (system["content"] + "\n" if system else "") + instruction
+                context.prefix = [{"role": "system", "content": rules}, *([preference] if preference else [])]
+            else:
+                context.prefix = prefix
             messages, usage = context.prepare(messages)
             blocked = usage["input"] > context.budget
             context_event({**usage, "blocked": blocked})
@@ -344,8 +355,8 @@ def run(profile, messages, tools, execute, emit, cancelled, *,
                              "личный промпт или вложения либо выберите модель с большим окном.")
             if cancelled.is_set():
                 raise InterruptedError()
-            answer = completion(profile, [*prefix, *messages], tools, cancelled,
-                                lambda text: emit("text", {"text": text}) if text else None)
+            stream = ReplyStream(lambda text: emit("text", {"text": text}))
+            answer = completion(profile, [*context.prefix, *messages], tools, cancelled, stream.write)
             if actual := getattr(answer, "prompt_tokens", None):
                 context_event({**usage, "input": actual, "source": "provider"})
             calls = answer.get("tool_calls") or []
@@ -353,9 +364,31 @@ def run(profile, messages, tools, execute, emit, cancelled, *,
                 raise ValueError("Модель вернула пустой ответ.")
             if any(not call.get("id") for call in calls) or len({c["id"] for c in calls}) != len(calls):
                 raise ValueError("Модель вернула некорректные идентификаторы вызовов.")
+            step_info = {"calls": len(calls)}
+            report = reported_failure(answer.get("content"))
+            if report:
+                verified, fact = tool_results.verify(report)
+                if verified:
+                    answer["content"] = fact
+                    emit("text", {"text": fact})
+                else:
+                    step_info["unconfirmed_tool_error"] = report["tool_name"]
+                    step_info["verification"] = fact
+                    if not calls:
+                        repeated = bool(tool_correction)
+                        tool_correction = fact
+                        checkpoint("model", step_info)
+                        if repeated:
+                            raise Paused(f"{fact} Модель повторно сообщила неподтверждённую ошибку. "
+                                         "Поиск можно продолжить с сохранённого шага.")
+                        continue
+                    answer["content"] = None
+            else:
+                stream.flush()
+            tool_correction = None
             messages.append(answer)
             pending = [{"call": call, "step": secrets.token_hex(12), "started": False} for call in calls]
-            checkpoint("model", {"calls": len(calls)}, finished=not calls)
+            checkpoint("model", step_info, finished=not calls)
             if not pending:
                 return [*([system] if system else []), *messages]
         while pending:
@@ -415,6 +448,7 @@ def run(profile, messages, tools, execute, emit, cancelled, *,
             result = result.message if isinstance(result, ToolPresentation) else result
             failed = failed or (isinstance(result, dict) and (bool(result.get("error")) or
                                  result.get("success") is False or result.get("execution_unknown") is True))
+            tool_results.record(name, call["id"], result, failed)
             feedback = result
             if failed and isinstance(result, dict) and not previous:
                 feedback, remember = tool_feedback(name, result, error)

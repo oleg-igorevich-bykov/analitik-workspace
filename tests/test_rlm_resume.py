@@ -96,6 +96,23 @@ class RLMResumeTests(unittest.TestCase):
         with patch("server.agent.completion", side_effect=completion):
             self.assertEqual(app.answer(data, lambda *_: None, threading.Event()), "done")
 
+    def test_resume_checks_report_against_tool_result_before_pause(self):
+        self.start(self.workplace(), tool("next", "rlm_execute", code="print(answer)"))
+        prompts = []
+
+        def respond(_, messages, *_args):
+            prompts.append(messages[0]["content"])
+            if len(prompts) == 1:
+                return {"role": "assistant", "content": json.dumps({
+                    "type": "tool_execution_failed", "tool_name": "rlm_start",
+                    "tool_call_id": "start", "error": "invented"})}
+            return {"role": "assistant", "content": "Поиск продолжен."}
+
+        self.resume(self.workplace(recover=True), respond)
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("rlm_start завершился успешно", prompts[1])
+        self.assertEqual(self.index.starts, 1)
+
     def test_resume_after_worker_restart_keeps_python_state_and_uses_results_once(self):
         app = self.workplace()
         self.start(app, tool("next", "rlm_execute", code="print(answer)"))
