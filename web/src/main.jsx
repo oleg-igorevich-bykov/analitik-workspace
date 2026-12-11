@@ -1,6 +1,6 @@
 import React, {createContext, useContext, useEffect, useEffectEvent, useMemo, useRef, useState} from "react";
 import {createRoot} from "react-dom/client";
-import {AssistantRuntimeProvider, ThreadPrimitive, MessagePrimitive, ComposerPrimitive,
+import {AssistantRuntimeProvider, ThreadPrimitive, MessagePrimitive,
   ActionBarPrimitive, useAuiState, useLocalRuntime} from "@assistant-ui/react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -8,6 +8,8 @@ import {Icon, IconField} from "./icons.jsx";
 import {ContextMeter, windowSources} from "./context-meter.jsx";
 import {DesktopUpdate, useDesktopUpdate} from "./desktop-update.jsx";
 import {WriteProposals} from "./write-proposals.jsx";
+import {LlmExchange} from "./llm-exchange.jsx";
+import {HistorySettings} from "./history-settings.jsx";
 import appIcon from "./assets/app.ico";
 import "./style.css";
 
@@ -34,7 +36,7 @@ function notifyDesktop(event) {
 async function api(path, data = {}) {
   const response = await fetch("/api/" + path, {method: "POST", headers, body: JSON.stringify(data)});
   const result = await response.json();
-  if (!response.ok) throw new Error(result.error);
+  if (!response.ok) throw Object.assign(new Error(result.error), {status: response.status});
   return result;
 }
 
@@ -166,9 +168,15 @@ function AssistantMessage() {
 }
 
 function Chat({thread, initial, onDone, onRunning, onReconnect, locked, conversationRef, modelOpen,
-               usage, profile, onUsage, changeModel, modelLocked}) {
+               usage, profile, onUsage, changeModel, modelLocked, supplementMode, canDraft,
+               supplements, onSupplement, awaitTurn, onTurn}) {
   const textKey = `analitik-draft-text:${thread}`;
   const filesKey = `analitik-draft-files:${thread}`;
+  const submissionKey = `analitik-supplement:${thread}`;
+  const [draftText, setDraftText] = useState(() => sessionStorage.getItem(textKey) || "");
+  const [supplementBusy, setSupplementBusy] = useState(false);
+  const [supplementError, setSupplementError] = useState("");
+  const draftTextRef = useRef(draftText);
   const [draft,setDraft] = useState(() => JSON.parse(sessionStorage.getItem(filesKey) ?? "[]"));
   const [posted,setPosted] = useState({});
   const [uploading,setUploading] = useState(false);
@@ -193,7 +201,7 @@ function Chat({thread, initial, onDone, onRunning, onReconnect, locked, conversa
         updateDraft([]);
       }
       const content = [];
-      onRunning(true);
+      onRunning(true, thread);
       try {
         const response = await fetch("/api/chat", {method:"POST", headers,
           body:JSON.stringify({thread, question, attachment_ids:files.map(file=>file.id)}), signal:abortSignal});
@@ -212,7 +220,10 @@ function Chat({thread, initial, onDone, onRunning, onReconnect, locked, conversa
             pending = pending.slice(boundary + 2);
             if (!entry.startsWith("data: ")) continue;
             const event = JSON.parse(entry.slice(6));
-            if (event.kind === "context") {
+            if (event.kind === "turn") {
+              onTurn(thread, event.turn);
+              continue;
+            } else if (event.kind === "context") {
               onUsage(thread, event);
               continue;
             } else if (event.kind === "text") {
@@ -244,22 +255,49 @@ function Chat({thread, initial, onDone, onRunning, onReconnect, locked, conversa
         if (error instanceof TypeError) onReconnect(thread);
         else yield {content:[...content, {type:"text",text:"**Ошибка запроса.** " + error.message}]};
       } finally {
-        onRunning(false);
+        onRunning(false, thread);
       }
     },
-  }), [thread, filesKey, onDone, onRunning, onReconnect, onUsage]);
+  }), [thread, filesKey, onDone, onRunning, onReconnect, onUsage, onTurn]);
   const runtime = useLocalRuntime(adapter, {initialMessages:initial});
   const composer = runtime.thread.composer;
-  useEffect(() => {
-    const text = sessionStorage.getItem(textKey);
-    if (text) composer.setText(text);
-    return composer.subscribe(() => {
-      const {text} = composer.getState();
-      if (text) sessionStorage.setItem(textKey, text);
-      else sessionStorage.removeItem(textKey);
-    });
-  }, [composer, textKey]);
-  const canAttach = () => Boolean(profile) && !locked && !modelOpen && !uploadingRef.current && !runtime.thread.getState().isRunning;
+  const changeText = value => {
+    draftTextRef.current = value;
+    setDraftText(value);
+    if (value) sessionStorage.setItem(textKey, value);
+    else sessionStorage.removeItem(textKey);
+  };
+  async function submitText() {
+    if (!profile || modelOpen || uploading || supplementBusy || !draftText.trim()) return;
+    if (!supplementMode) {
+      if (locked || runtime.thread.getState().isRunning) return;
+      composer.setText(draftText);
+      changeText("");
+      composer.send();
+      return;
+    }
+    const text = draftText;
+    const previous = JSON.parse(sessionStorage.getItem(submissionKey) || "null");
+    const id = previous?.text === text ? previous.id : crypto.randomUUID();
+    let target = previous?.text === text ? previous.turn : null;
+    sessionStorage.setItem(submissionKey, JSON.stringify({id, text, turn:target}));
+    setSupplementBusy(true);
+    setSupplementError("");
+    try {
+      target = target || await awaitTurn(thread);
+      if (!target) throw new Error("Ход не начался. Дополнение осталось в черновике.");
+      sessionStorage.setItem(submissionKey, JSON.stringify({id, text, turn:target}));
+      const receipt = await api("chat/supplement", {thread, id, text, turn:target});
+      onSupplement({...receipt, text});
+      if (draftTextRef.current === text && sessionStorage.getItem(textKey) === text) changeText("");
+      sessionStorage.removeItem(submissionKey);
+    } catch (error) {
+      if (error.status >= 400 && error.status < 500) sessionStorage.removeItem(submissionKey);
+      setSupplementError(error.message);
+    }
+    finally { setSupplementBusy(false); }
+  }
+  const canAttach = () => Boolean(profile) && !locked && !supplementMode && !modelOpen && !uploadingRef.current && !runtime.thread.getState().isRunning;
   async function attachFiles(files) {
     if (!files.length || !canAttach()) return;
     if (files.length + draftRef.current.length > 5) {
@@ -338,25 +376,36 @@ function Chat({thread, initial, onDone, onRunning, onReconnect, locked, conversa
         </div></ThreadPrimitive.Empty>
         <ThreadPrimitive.Messages components={{UserMessage, AssistantMessage}} />
       </ThreadPrimitive.Viewport>
-      <ComposerPrimitive.Root className="composer">
+      <form className="composer" onSubmit={event=>{event.preventDefault();submitText();}}>
         {!locked && draft.length > 0 && <ul className="file-chips" aria-label="Файлы в черновике">
           {draft.map(file=><li key={file.id}><Icon name="paperclip" />{file.name}<button type="button" aria-label={"Убрать "+file.name}
             onClick={()=>updateDraft(draftRef.current.filter(x=>x.id!==file.id))}><Icon name="x" /></button></li>)}
         </ul>}
         {uploadError && <p className="bad" role="alert">{uploadError}</p>}
-        {!locked && <div className="composer-row">
+        {supplementError && <p className="bad" role="alert">{supplementError}</p>}
+        {supplementBusy && <p role="status">Отправляю дополнение после подтверждения хода…</p>}
+        {!!supplements.length && <ul className="supplement-status" aria-label="Дополнения">
+          {supplements.slice(-5).map(item=><li key={item.id}><span>{item.text}</span><small title={item.error || undefined}>
+            {item.state === "sent" ? `Передано модели · попытка ${item.attempt}` :
+              item.error ? "В очереди после ошибки" : "В очереди"}</small></li>)}
+        </ul>}
+        {canDraft && <div className="composer-row">
           <input ref={fileInput} type="file" accept=".docx,.xlsx,.csv,.txt,.png,.jpg,.jpeg,.webp" multiple hidden
             onChange={event=>{
               const files = Array.from(event.target.files);
               event.target.value = "";
               attachFiles(files);
             }} />
-          <ThreadPrimitive.If running={false}><button type="button" className="attach-button" disabled={!profile || uploading}
+          {!supplementMode && !locked && <button type="button" className="attach-button" disabled={!profile || uploading}
             title="Прикрепить файл" aria-label={uploading ? "Добавляю файлы" : "Прикрепить файл"}
-            onClick={()=>fileInput.current.click()}><Icon name={uploading ? "clock" : "paperclip"} /></button></ThreadPrimitive.If>
-          <IconField name="edit"><ComposerPrimitive.Input placeholder="Сообщение аналитику" rows={1}
-            disabled={!profile || uploading || modelOpen}
-            addAttachmentOnPaste={false} aria-label="Сообщение аналитику" /></IconField>
+            onClick={()=>fileInput.current.click()}><Icon name={uploading ? "clock" : "paperclip"} /></button>}
+          <IconField name="edit"><textarea placeholder={supplementMode ? "Дополнение к текущему ответу" : "Сообщение аналитику"} rows={1}
+            value={draftText} onChange={event=>changeText(event.target.value)} aria-label="Сообщение аналитику"
+            onKeyDown={event=>{
+              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                event.preventDefault();submitText();
+              }
+            }} /></IconField>
         </div>}
         <div className="composer-footer">
           <button type="button" className="composer-model" onClick={changeModel} disabled={modelLocked}
@@ -364,23 +413,23 @@ function Chat({thread, initial, onDone, onRunning, onReconnect, locked, conversa
             <Icon name="chip" /><span>{profile?.model || "Выбрать модель"}</span>
           </button>
           {profile && <ContextMeter usage={usage} profile={profile} />}
-          {!locked && <div className="composer-actions">
-            <ThreadPrimitive.If running><button type="button" onClick={stop} title="Стоп" aria-label="Стоп">
+          {(supplementMode || !locked) && <div className="composer-actions">
+            {supplementMode && <button type="button" onClick={stop} title="Стоп" aria-label="Стоп">
               <Icon name="stop" /><span>Стоп</span>
-            </button></ThreadPrimitive.If>
-            <ThreadPrimitive.If running={false}><ComposerPrimitive.Send disabled={!profile || uploading || modelOpen}
-              title="Отправить" aria-label="Отправить">
-              <Icon name="send" /><span>Отправить</span>
-            </ComposerPrimitive.Send></ThreadPrimitive.If>
+            </button>}
+            <button type="submit" disabled={!profile || uploading || modelOpen || supplementBusy || !draftText.trim()}
+              title={supplementMode ? "Дописать" : "Отправить"} aria-label={supplementMode ? "Дописать" : "Отправить"}>
+              <Icon name="send" /><span>{supplementMode ? "Дописать" : "Отправить"}</span>
+            </button>
           </div>}
         </div>
-      </ComposerPrimitive.Root>
+      </form>
     </ThreadPrimitive.Root>
   </AssistantRuntimeProvider></ChatContext.Provider>;
 }
 
 function ModelSettings({presets, profile, known, save, close, chatSettings, maxToolLimit, maxPromptLength,
-                        defaultPrompt, onChatSettings}) {
+                        defaultPrompt, onChatSettings, refreshHistory}) {
   const [form, setForm] = useState(profile ? {...profile,key:""} : {...presets.custom, preset:"custom", key:""});
   const [tested, setTested] = useState(Boolean(profile));
   const [busy, setBusy] = useState(false);
@@ -483,6 +532,7 @@ function ModelSettings({presets, profile, known, save, close, chatSettings, maxT
         {chatFeedback.text}
       </p>}
     </form>
+    <HistorySettings api={api} onChanged={refreshHistory} />
   </section></div>;
 }
 
@@ -494,11 +544,11 @@ function AppName({version, heading = false}) {
   </div>;
 }
 
-function Login({state, account, setAccount, onOpen, onQuit, onForget, saved, baseStartupMessage, updatePanel}) {
+function Login({state, account, setAccount, onOpen, onQuit, onForget, saved, baseStartupMessage, updatePanel, target}) {
   const [form,setForm] = useState({git:state.git, gateway:"", username:"", password:"", otp:""});
-  const [repo,setRepo] = useState("");
-  const [connection,setConnection] = useState("");
-  const [baseName,setBaseName] = useState("");
+  const [repo,setRepo] = useState(target?.repo || "");
+  const [connection,setConnection] = useState(target?.connection || "");
+  const [baseName,setBaseName] = useState(target?.base || "");
   const [baseUser,setBaseUser] = useState("");
   const [basePassword,setBasePassword] = useState("");
   const [useSaved,setUseSaved] = useState(true);
@@ -598,12 +648,46 @@ function App() {
   const [closed,setClosed] = useState(false);
   const [remembered,setRemembered] = useState(false), [signInStatus,setSignInStatus] = useState("idle");
   const [savedIdentity,setSavedIdentity] = useState(null);
+  const [supplements,setSupplements] = useState([]);
+  const [expires,setExpires] = useState(null);
+  const [target,setTarget] = useState(null);
+  const [exchangeOpen,setExchangeOpen] = useState(false);
   const selected = useRef(thread), boot = useRef(null), connectionLost = useRef(false);
+  const runningTurn = useRef(null);
   const threadRequest = useRef(0), pendingThread = useRef(null);
   const automatic = useRef(false);
   const scopeKey = useRef("");
+  const knownChats = useRef(new Set());
   const conversationRef = useRef(null);
   const desktopUpdate = useDesktopUpdate(Boolean(state) && !closed);
+  const startTurn = React.useCallback(id=>{
+    runningTurn.current?.resolve(null);
+    let resolve;
+    const ready = new Promise(done=>{resolve=done;});
+    runningTurn.current = {thread:id, turn:null, ready, resolve};
+  },[]);
+  const noteTurn = React.useCallback((id, turn)=>{
+    if (id !== selected.current || !turn) return;
+    if (runningTurn.current?.thread !== id) startTurn(id);
+    runningTurn.current.turn = turn;
+    runningTurn.current.resolve(turn);
+  },[startTurn]);
+  const waitForTurn = React.useCallback(id=>{
+    const active = runningTurn.current;
+    return active?.thread === id ? active.turn || active.ready : null;
+  },[]);
+  const finishTurn = React.useCallback(id=>{
+    const active = runningTurn.current;
+    if (active?.thread === id) {
+      active.resolve(null);
+      runningTurn.current = null;
+    }
+  },[]);
+  const trackRunning = React.useCallback((active, id)=>{
+    if (active) startTurn(id);
+    else finishTurn(id);
+    setRunning(active);
+  },[startTurn,finishTurn]);
   const choose = React.useCallback(id=>{
     threadRequest.current++;
     pendingThread.current = null;
@@ -618,6 +702,7 @@ function App() {
       pendingThread.current = id;
       setThreadLoading(true);
       setExportOpen(false);
+      setExchangeOpen(false);
     }
     const request = ++threadRequest.current;
     try {
@@ -625,6 +710,8 @@ function App() {
       if (request !== threadRequest.current) return;
       if (select) choose(id);
       setPhase(detail.phase);setReason(detail.reason||"");setWrites(detail.writes || []);
+      if (detail.phase === "running") noteTurn(id, detail.turn);
+      setExpires(detail.delete_at);setSupplements(detail.supplements || []);
       setContextUsage(detail.context_usage);
       if (rebuild) {setInitial(detail.messages);setRevision(n=>n+1);}
     } catch (error) {
@@ -635,8 +722,22 @@ function App() {
       }
       throw error;
     }
-  },[choose]);
-  const refresh = React.useCallback(()=>api("threads").then(setThreads).catch(e=>setError(e.message)),[]);
+  },[choose,noteTurn]);
+  const refresh = React.useCallback(()=>api("threads", {grouped:true}).then(groups=>{
+    setThreads(groups);
+    const listings = new Set(groups.flatMap(group=>[...group.active, ...group.archive].map(item=>item.id)));
+    const current = selected.current;
+    const savedKey = scopeKey.current && `${scopeKey.current}:saved-thread`;
+    const saved = savedKey && sessionStorage.getItem(savedKey);
+    if ((knownChats.current.has(current) || saved === current) && !listings.has(current)) {
+      for (const name of ["draft-text", "draft-files", "supplement"]) sessionStorage.removeItem(`analitik-${name}:${current}`);
+      if (savedKey) sessionStorage.removeItem(savedKey);
+      setExchangeOpen(false);setInitial([]);setPhase("done");setReason("");setWrites([]);setExpires(null);setSupplements([]);
+      choose(crypto.randomUUID());
+    }
+    if (savedKey && listings.has(current)) sessionStorage.setItem(savedKey, current);
+    knownChats.current = listings;
+  }).catch(e=>setError(e.message)),[choose]);
   const updateUsage = React.useCallback((id, usage)=>{
     if (selected.current === id) setContextUsage(previous => ({
       ...usage,
@@ -645,18 +746,18 @@ function App() {
   },[]);
   const terminal = React.useCallback(id=>{
     refresh();
-    load(id,{rebuild:false}).catch(()=>{connectionLost.current=true;setOffline(true);});
+    load(id).catch(()=>{connectionLost.current=true;setOffline(true);});
   },[load,refresh]);
   const reconnect = React.useCallback(()=>{
     connectionLost.current=true;
     setOffline(true);
   },[]);
-  const openContext = React.useCallback((next, user, restore=false)=>{
+  const openContext = React.useCallback((next, user, restore=false, desiredThread=null)=>{
     scopeKey.current=JSON.stringify([location.origin,user,next.repo,next.base,next.branch]);
-    const id=(restore && sessionStorage.getItem(scopeKey.current)) || crypto.randomUUID();
-    setInitial([]);setPhase("done");setReason("");setWrites([]);setContext(next);choose(id);
+    const id=desiredThread || (restore && sessionStorage.getItem(scopeKey.current)) || crypto.randomUUID();
+    setInitial([]);setPhase("done");setReason("");setWrites([]);setContext(next);setExpires(null);setSupplements([]);choose(id);
     refresh();
-    if (restore) load(id,{select:true}).catch(e=>setError(e.message));
+    if (restore || desiredThread) load(id,{select:true}).catch(e=>setError(e.message));
   },[choose,load,refresh]);
   useEffect(()=>{
     api("state").then(next=>{
@@ -711,7 +812,39 @@ function App() {
     },1300);
     return ()=>{active=false;clearInterval(timer);};
   },[state,context,load,refresh,reconnect,closed,phase,running,resumeBusy,openContext,profile,choose]);
-  const reset = () => {setInitial([]);setPhase("done");setReason("");setWrites([]);setExportOpen(false);choose(crypto.randomUUID());};
+  useEffect(()=>{
+    if (!context) return;
+    const timer = setInterval(refresh, 20000);
+    return ()=>clearInterval(timer);
+  },[context,refresh]);
+  useEffect(()=>{
+    if (!(running || resumeBusy || phase === "running")) return;
+    const timer = setInterval(()=>api("thread/supplements", {thread}).then(setSupplements).catch(()=>{}), 1000);
+    return ()=>clearInterval(timer);
+  },[thread,running,resumeBusy,phase]);
+  const reset = () => {setInitial([]);setPhase("done");setReason("");setWrites([]);setExpires(null);
+    setSupplements([]);setExportOpen(false);setExchangeOpen(false);choose(crypto.randomUUID());};
+
+  async function selectChat(repo, entry) {
+    try {
+      setError("");
+      if (entry.current) await load(entry.id, {select:true});
+      else {
+        await api("disconnect");
+        setTarget({repo, base: entry.base, connection: entry.connection, id:entry.id});
+        setContext(null);
+      }
+    } catch (error) {setError(error.message);}
+  }
+
+  async function moveToArchive(archived) {
+    setError("");
+    try {
+      const status = await api("thread/archive", {thread, archived});
+      setExpires(status.delete_at);
+      await refresh();
+    } catch (error) {setError(error.message);}
+  }
   async function decideWrite(id, action) {
     const current = selected.current;
     setWriteBusy({id, action});setError("");
@@ -728,6 +861,7 @@ function App() {
   async function resume() {
     setResumeBusy(true);setError("");
     const current = selected.current;
+    startTurn(current);
     try {
       const response=await fetch("/api/chat",{method:"POST",headers,body:JSON.stringify({thread:current,resume:true})});
       if(!response.ok)throw new Error((await response.json()).error);
@@ -744,7 +878,8 @@ function App() {
           pending=pending.slice(boundary+2);
           if (entry.startsWith("data: ")) {
             const event=JSON.parse(entry.slice(6));
-            if (event.kind==="context") updateUsage(current,event);
+            if (event.kind==="turn") noteTurn(current,event.turn);
+            else if (event.kind==="context") updateUsage(current,event);
             else notifyDesktop(event);
           }
         }
@@ -754,7 +889,7 @@ function App() {
     } catch(e) {
       if(e instanceof TypeError)reconnect();
       else setError(e.message);
-    } finally {setResumeBusy(false);}
+    } finally {finishTurn(current);setResumeBusy(false);}
   }
   async function save(format) {
     setExportBusy(true);setError("");
@@ -789,6 +924,8 @@ function App() {
   const busy = running || resumeBusy || Boolean(writeBusy);
   const executingWrite = writes.some(item => item.status === "applying");
   const operationActive = busy || phase === "running" || executingWrite;
+  const knownThread = threads.some(group=>[...group.active,...group.archive].some(item=>item.id===thread));
+  const supplementMode = running || resumeBusy || phase === "running";
   const updatePanel = <DesktopUpdate {...desktopUpdate} busy={operationActive} />;
   const paused = ["paused","interrupted","stopped"].includes(phase);
   const awaitingWrite = writes.some(item => item.status === "pending" || item.status === "applying");
@@ -799,18 +936,27 @@ function App() {
   if (closed) return <main className="entry" role="status">Приложение завершило работу. Можно закрыть вкладку.</main>;
   if (!state) return <main className="entry" role="status">{error || "Загружаю рабочее место…"}</main>;
   return <>
-    {!context ? <Login state={state} account={account} setAccount={setAccount} onQuit={quit} onForget={forget}
+    {!context ? <Login state={state} account={account} setAccount={setAccount} onQuit={quit} onForget={forget} target={target}
       baseStartupMessage={baseStartupMessage} updatePanel={updatePanel}
       saved={{remembered,identity:savedIdentity,status:signInStatus,retry:retrySignIn}} onOpen={next=>{
-      setError("");openContext(next,account?.user);if (!profile) setModelOpen(true);
+      setError("");openContext(next,account?.user,false,target?.repo === next.repo && target?.base === next.base ? target.id : null);
+      setTarget(null);if (!profile) setModelOpen(true);
     }} /> : <div className="workspace">
       <aside><div className="app-heading"><AppName version={state.app_version} />{updatePanel}</div>
         <button className="new" disabled={busy || offline} onClick={reset}><Icon name="plus" />Новый чат</button>
-        <nav aria-label="История чатов">{threads.map(x=><button key={x.id} disabled={busy || offline}
-          aria-current={x.id === thread ? "page" : undefined}
-          onClick={()=>load(x.id,{select:true}).catch(e=>setError(e.message))}><Icon name="chat" />{x.title}</button>)}</nav>
+        <nav aria-label="История чатов">{threads.map(group=><details key={group.project} open={group.project === context.repo || undefined}>
+          <summary>{group.project}</summary>
+          {group.active.map(item=><button type="button" key={item.id} disabled={busy || offline}
+            aria-current={item.id === thread ? "page" : undefined} onClick={()=>selectChat(group.project,item)}>
+            <span>{item.title}</span><small>{item.base}</small></button>)}
+          <details className="project-archive"><summary>Архив {group.archive.length > 0 ? `(${group.archive.length})` : ""}</summary>
+            {group.archive.length ? group.archive.map(item=><button type="button" key={item.id} disabled={busy || offline}
+              aria-current={item.id === thread ? "page" : undefined} onClick={()=>selectChat(group.project,item)}>
+              <span>{item.title}</span><small>{item.base}</small></button>) : <small>В архиве пока пусто</small>}
+          </details>
+        </details>)}</nav>
         <button className="change" disabled={busy || offline} onClick={async()=>{
-          try {await api("disconnect");setContext(null);setThreads([]);reset();}
+          try {await api("disconnect");setTarget(null);setContext(null);setThreads([]);reset();}
           catch(e){setError(e.message);}
         }}><Icon name="swap" />Сменить проект или базу</button>
         {remembered && <button className="change" disabled={busy || offline} onClick={forget}><Icon name="key" />Забыть учётные данные</button>}
@@ -819,35 +965,43 @@ function App() {
       <main className="conversation" ref={conversationRef}>
         <header><div><strong>{context.repo} <small>main</small></strong><span>{context.base}</span></div>
           <div className="header-actions">
-            <button disabled={offline || threadLoading || exportBusy || (!busy && !threads.some(entry=>entry.id===thread))} aria-expanded={exportOpen}
+            <button type="button" disabled={offline || threadLoading || (!knownThread && !supplementMode)} onClick={()=>setExchangeOpen(true)}>Обмен с LLM</button>
+            {knownThread && <button type="button" disabled={operationActive || offline || threadLoading}
+              onClick={()=>moveToArchive(expires == null)}>{expires == null ? "В архив" : "Восстановить"}</button>}
+            <button disabled={offline || threadLoading || exportBusy || (!busy && !knownThread)} aria-expanded={exportOpen}
               onClick={()=>setExportOpen(!exportOpen)}><Icon name={exportBusy ? "clock" : "download"} />{exportBusy?"Готовлю файл…":"Сохранить диалог"}</button>
             {exportOpen && <div className="export-menu"><button onClick={()=>save("md")}><Icon name="file" />Markdown</button>
               <button onClick={()=>save("pdf")}><Icon name="file" />PDF</button></div>}
           </div></header>
         {offline && <p className="chat-status" role="status">Восстанавливаю связь с сервером. Переписка сохранена.</p>}
         {threadLoading && <p className="chat-status" role="status">Открываю диалог…</p>}
+        {expires != null && <p className="chat-status" role="status">Диалог в архиве. Дата удаления {new Date(expires * 1000).toLocaleString()}.</p>}
         {baseStarting && <p className="chat-status" role="status">{baseStartupMessage}</p>}
         {(baseStarting || baseStatus==="attention") && <div className="chat-status">
           {baseStatus==="attention" && <span>Проверьте вход или открытие Toolkit в 1С.</span>}
           <button onClick={()=>api("base/show").catch(e=>setError(e.message))}><Icon name="external" />Открыть 1С</button></div>}
         {error && <p role="alert" className="page-error bad">{error}</p>}
         <Chat key={thread+":"+revision} thread={thread} initial={initial} onDone={terminal}
-          onReconnect={reconnect} onRunning={setRunning} conversationRef={conversationRef} modelOpen={modelOpen}
+          onReconnect={reconnect} onRunning={trackRunning} onTurn={noteTurn} awaitTurn={waitForTurn}
+          conversationRef={conversationRef} modelOpen={modelOpen}
           profile={profile} usage={contextUsage} onUsage={updateUsage}
           changeModel={()=>setModelOpen(true)} modelLocked={operationActive || offline}
-          locked={threadLoading || offline || paused || resumeBusy || Boolean(writeBusy) || baseStarting || (phase==="running" && !running)} />
+          canDraft={expires == null && !threadLoading} supplementMode={supplementMode && expires == null && !offline}
+          supplements={supplements} onSupplement={item=>setSupplements(items=>[...items.filter(previous=>previous.id!==item.id),item])}
+          locked={expires != null || threadLoading || offline || paused || resumeBusy || Boolean(writeBusy) || baseStarting || (phase==="running" && !running)} />
         <WriteProposals items={writes} onDecision={decideWrite} busy={writeBusy}
           disabled={busy || offline || threadLoading || phase === "running"} ready={baseStatus === "ready"} />
-        {(paused || resumeBusy) && <div className="chat-status resume">
+        {expires == null && (paused || resumeBusy) && <div className="chat-status resume">
           <span>{resumeBusy ? "Продолжаю с сохранённого шага…" : reason}</span>
-          {resumeBusy ? <button onClick={()=>api("stop").catch(e=>setError(e.message))}><Icon name="stop" />Стоп</button> :
-            !awaitingWrite && <button className="primary" disabled={offline || threadLoading || !profile || busy || baseStarting} onClick={resume}>
+          {!resumeBusy && !awaitingWrite && <button className="primary" disabled={offline || threadLoading || !profile || busy || baseStarting} onClick={resume}>
               <Icon name="arrow-right" />Продолжить</button>}
         </div>}
       </main></div>}
+    {exchangeOpen && <LlmExchange key={thread} thread={thread} api={api} headers={headers} close={()=>setExchangeOpen(false)} />}
     {modelOpen && <ModelSettings presets={state.presets} profile={profile} known={modelProfiles}
       chatSettings={chatSettings} maxToolLimit={state.max_tool_limit} maxPromptLength={state.max_prompt_length}
       defaultPrompt={state.default_agent_prompt} onChatSettings={setChatSettings}
+      refreshHistory={context ? refresh : ()=>{}}
       save={(next,known)=>{
         setProfile(next);setModelProfiles(known||{});setModelOpen(false);setContextUsage(null);
         const target = pendingThread.current;

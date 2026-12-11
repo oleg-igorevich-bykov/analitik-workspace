@@ -33,6 +33,28 @@ class ReplyStream:
         self.parts = None
 
 
+class TagStream:
+    """Publish prose immediately while holding an unfinished bracketed tag."""
+
+    def __init__(self, publish):
+        self.publish = publish
+        self.tail = ''
+
+    def write(self, text):
+        value = self.tail + text
+        self.tail = ''
+        left = value.rfind('[')
+        if left > value.rfind(']') and len(value) - left <= 40:
+            value, self.tail = value[:left], value[left:]
+        if value:
+            self.publish(value)
+
+    def flush(self):
+        if self.tail:
+            self.publish(self.tail)
+            self.tail = ''
+
+
 def reported_failure(content):
     if not isinstance(content, str):
         return None

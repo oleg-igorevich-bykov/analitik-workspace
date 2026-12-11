@@ -13,6 +13,7 @@ from openpyxl import load_workbook
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from .exports import text
+from .pii_payload import safe_slice
 
 MAX_UPLOAD = 6 * 1024 * 1024
 MAX_EXCERPT = 11000
@@ -26,7 +27,7 @@ def office_guard(raw):
             raise ValueError("После распаковки документ слишком велик.")
 
 
-def extract(filename, encoded):
+def extract(filename, encoded, *, image_filter=None, text_filter=None):
     name = text(filename, 170)
     if PurePath(name).name != name or any(ch in name for ch in ("\\", "/")):
         raise ValueError("Ожидается имя файла.")
@@ -76,6 +77,8 @@ def extract(filename, encoded):
                 if image.format != IMAGE_TYPES[extension] or image.width * image.height > 24_000_000:
                     raise ValueError("Некорректный формат или слишком большие размеры изображения.")
                 source = ImageOps.exif_transpose(image)
+                if image_filter:
+                    return name, image_filter(source)
                 source.thumbnail((1900, 1900))
                 buffer = BytesIO()
                 if source.mode in {"RGBA", "LA"} or "transparency" in source.info:
@@ -95,5 +98,10 @@ def extract(filename, encoded):
     except (BadZipFile, KeyError, OSError, StopIteration, XMLSyntaxError, PackageNotFoundError,
             UnidentifiedImageError, Image.DecompressionBombError):
         raise ValueError("Не удалось прочитать вложение. Проверьте формат документа.") from None
-    suffix = "\n[Вложение сокращено.]" if len(body) > MAX_EXCERPT else ""
-    return name, body[:MAX_EXCERPT] + suffix
+    def limited(value):
+        suffix = "\n[Вложение сокращено.]" if len(value) > MAX_EXCERPT else ""
+        return safe_slice(value, 0, MAX_EXCERPT) + suffix
+
+    if text_filter:
+        return name, (limited(body), limited(text_filter(body)))
+    return name, limited(body)

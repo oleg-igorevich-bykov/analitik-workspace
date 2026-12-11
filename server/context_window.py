@@ -169,7 +169,8 @@ def excerpt(text, maximum, query_words):
             candidates = list(RELEVANCE_WORDS.finditer(line))
             locations = [match.start() for match in candidates if match.group().lower() in query_words]
             left = max(0, (locations[0] if locations else 0) - width // 3)
-            line = ("…" if left else "") + line[left:left + width - 2] + "…"
+            from .pii_payload import safe_slice
+            line = ("…" if left else "") + safe_slice(line, left, left + width - 2) + "…"
         selected[index] = line
         seen.add(line)
         remaining -= len(line) + 1
@@ -300,11 +301,16 @@ def summarize(group, query_words, maximum):
                     continue
             reduced = shrink(result, min(1450, maximum), query_words)
             notes.append("Результат: " + (reduced if isinstance(reduced, str) else compact_json(reduced)))
-    return {"role": "assistant", "content": SUMMARY + excerpt("\n".join(notes), maximum, query_words)}
+    summary = {"role": "assistant", "content": SUMMARY + excerpt("\n".join(notes), maximum, query_words)}
+    if any("_pii" in message for message in group):
+        from .pii_payload import PiiPayload
+        tags = set().union(*(message.get("_pii", {}).get("tags", ()) for message in group))
+        return PiiPayload.mark(summary, tags)
+    return summary
 
 
 class ContextWindow:
-    def __init__(self, profile, tools, question="", prefix=(), counter=None):
+    def __init__(self, profile, tools, question="", prefix=(), counter=None, wire=None):
         settings = context_profile(profile)
         self.window = settings["context_window"]
         self.reserve = settings["response_reserve"]
@@ -315,10 +321,13 @@ class ContextWindow:
         self.prefix = prefix
         self.query_words = words(question)
         self.counter = counter
+        self.wire = wire
         self.stalled = None
 
     def measure(self, messages):
         full = [*self.prefix, *messages]
+        if self.wire:
+            full = self.wire(full)
         estimated = estimate(full, self.tools)
         expected = self.counter(full, self.tools) if self.counter else None
         exact = type(expected) is int and expected > 0
@@ -396,3 +405,4 @@ class ContextWindow:
                 for start, end in reversed(sections):
                     candidate[start:end] = [summarize(messages[start:end], self.query_words, max(320, limit // factor))]
                 yield candidate
+

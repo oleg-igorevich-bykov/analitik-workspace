@@ -132,14 +132,52 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/attach":
                 self.send(200, app.attach(data["thread"], data["name"], data["content"]))
                 return
-            if path in {"/api/threads", "/api/thread", "/api/thread/export", "/api/thread/result"}:
+            if path == '/api/chat/supplement':
+                target = data.get('turn')
+                if not target:
+                    raise ValueError('Не указан целевой ход дополнения.')
+                self.send(200, app.supplement(data['thread'], data['id'], data['text'], target=target))
+                return
+            if path == '/api/history/storage':
+                self.send(200, app.storage.stats(app.scope if app.context else None))
+                return
+            if path in {"/api/threads", "/api/thread", "/api/thread/export", "/api/thread/result", '/api/thread/supplements',
+                        "/api/thread/exchange", "/api/thread/exchange/detail", "/api/thread/exchange/export",
+                        "/api/thread/exchange/image"}:
                 if not app.context:
                     raise ValueError("Выберите проект и базу.")
                 if path == "/api/threads":
-                    self.send(200, app.threads())
+                    self.send(200, app.threads(grouped=bool(data.get('grouped'))))
                     return
                 thread_id = data["thread"]
+                if path == '/api/thread/supplements':
+                    app.check_thread(thread_id, required=True)
+                    self.send(200, app.journal.supplements(app.scope, thread_id))
+                    return
+                if path.startswith('/api/thread/exchange'):
+                    app.check_thread(thread_id, required=True)
+                    exchange = app.llm_exchange
+                    if path.endswith('/detail'):
+                        self.send(200, exchange.detail(app.scope, thread_id, data['id']))
+                    elif path.endswith('/image'):
+                        import base64
+                        detail = exchange.detail(app.scope, thread_id, data['id'])
+                        images = [part['image_url']['url'] for message in json.loads(detail['request_body']).get('messages', ())
+                                  if isinstance(message.get('content'), list) for part in message['content']
+                                  if part.get('type') == 'image_url']
+                        index = int(data['index'])
+                        if not 0 <= index < len(images):
+                            raise ValueError('Изображение не найдено в этой попытке.')
+                        prefix, _, image = images[index].partition(',')
+                        self.send(200, base64.b64decode(image, validate=True), prefix.removeprefix('data:').partition(';')[0])
+                    elif path.endswith('/export'):
+                        self.send(200, exchange.export(app.scope, thread_id), 'application/x-ndjson; charset=utf-8', 'Обмен с LLM.jsonl')
+                    else:
+                        self.send(200, {'attempts': exchange.list(app.scope, thread_id, data.get('after', 0)),
+                                        'turns': app.journal.summaries(app.scope, thread_id)})
+                    return
                 if path == "/api/thread/result":
+                    app.check_thread(thread_id, required=True)
                     self.send(200, redact(app.journal.result(app.scope, thread_id, data["id"])))
                     return
                 if path == "/api/thread":
@@ -197,14 +235,29 @@ class Handler(BaseHTTPRequestHandler):
                     result = {"ok": True}
                 elif path == "/api/chat/settings":
                     result = app.set_chat_settings(data.get("tool_limit"), data.get("agent_prompt"))
+                elif path == '/api/history/limit':
+                    app.storage.limit(data['limit_mib'])
+                    result = app.storage.stats(app.scope if app.context else None)
+                elif path == '/api/history/cleanup':
+                    removed = 0
+                    while count := app.storage.clean():
+                        removed += count
+                    result = {'removed': removed, 'storage': app.storage.stats(app.scope if app.context else None)}
+                elif path == '/api/history/compact':
+                    result = {**app.storage.compact(), 'storage': app.storage.stats(app.scope if app.context else None)}
                 elif not app.context:
                     raise ValueError("Выберите проект и базу.")
+                elif path == '/api/thread/archive':
+                    if type(data.get('archived')) is not bool:
+                        raise ValueError('Укажите состояние архива.')
+                    result = app.archive(data['thread'], data['archived'])
                 elif path == "/api/write/decision":
                     if self.headers.get("Origin") != self.server.address:
                         self.send(403, {"error": "Примите решение о записи в окне приложения."})
                         return
                     if not isinstance(data, dict) or set(data) != {"thread", "id", "decision"}:
                         raise ValueError("Передайте только диалог, предложение и решение.")
+                    app.check_thread(data['thread'], mutable=True, required=True)
                     result = app.writes.decide(data["thread"], data["id"], data["decision"])
                 elif path == "/api/chat":
                     self.chat(app, data)

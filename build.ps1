@@ -10,6 +10,8 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Не удалось собрать интерфейс.' }
     } finally { Pop-Location }
     if ($Package -or $DesktopBackend) {
+        & $Python tools/prepare_pii_assets.py --check
+        if ($LASTEXITCODE -ne 0) { throw 'Подготовьте локальные ресурсы OCR и NER командой python tools/prepare_pii_assets.py.' }
         $options = @('--noconfirm', 'AnalitikWorkspace.spec')
         if ($DesktopBackend) { $options += @('--', '--desktop-backend') }
         & $Python -m PyInstaller @options

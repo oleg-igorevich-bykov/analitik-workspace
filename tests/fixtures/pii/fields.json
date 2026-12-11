@@ -1,0 +1,20 @@
+{
+  "screen": {"size": [1150, 360], "format": "PNG", "font_size": 56,
+    "lines": [
+      {"text": "INN 7707083893", "at": [24, 28], "expected_tag": "INN", "original": "7707083893"},
+      {"text": "PHONE +7 (912) 345-67-89", "at": [24, 120], "expected_tag": "PHONE", "original": "+7 (912) 345-67-89"},
+      {"text": "CHECK 2026", "at": [24, 212], "control": "CHECK 2026"}
+    ]
+  },
+  "text": [
+    {"source": "Александр Сергеевич Пушкин", "expected": "PER", "original": "Александр Сергеевич Пушкин"},
+    {"source": "ООО «Северный маяк»", "expected": "ORG", "original": "ООО «Северный маяк»"},
+    {"source": "ИНН 7707083894", "expected": "INN", "original": "7707083894"},
+    {"source": "СНИЛС 112-233-445 95", "expected": "SNILS", "original": "112-233-445 95"},
+    {"source": "Паспорт 45 08 123456", "expected": "PASSPORT", "original": "45 08 123456"},
+    {"source": "Карта 4111 1111 1111 1111", "expected": "CARD", "original": "4111 1111 1111 1111"},
+    {"source": "Расчётный счёт 40702810900000000001", "expected": "ACC", "original": "40702810900000000001"},
+    {"source": "Телефон +7 (912) 345-67-89", "expected": "PHONE", "original": "+7 (912) 345-67-89"}
+  ],
+  "controls": ["Заявка 536471", "Дата 12.12.2026", "Сумма 9999,50", "Справочник.Контрагенты"]
+}

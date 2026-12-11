@@ -11,7 +11,9 @@ from urllib.parse import urlsplit
 
 from .context_window import CONTEXT_DEFAULTS, ContextWindow, context_profile, preview_result
 from .http import events, http, json_http
+from .llm_exchange import ATTEMPT, linked_supplements, observing
 from .mcp import MCPToolError, error_message, execution_limit_exceeded, transport_error_kind
+from .pii_text import PiiPreparationError
 from .tool_reports import ReplyStream, TurnToolResults, reported_failure
 
 PRESETS = {
@@ -94,10 +96,13 @@ def provider_counter(profile):
         if not available:
             return None
         try:
-            result = json_http(url, headers={**request_headers(profile), "Accept": "application/json"},
-                               payload={"model": profile["model"], "messages": messages, "tools": tools,
-                                        "add_generation_prompt": True}, timeout=8)
+            with observing():
+                result = json_http(url, headers={**request_headers(profile), "Accept": "application/json"},
+                                   payload={"model": profile["model"], "messages": messages, "tools": tools,
+                                            "add_generation_prompt": True}, timeout=8)
             return result.get("count") if isinstance(result, dict) else None
+        except PiiPreparationError:
+            raise
         except (OSError, ValueError):
             available = False
             return None
@@ -111,25 +116,29 @@ def open_completion(url, headers, payload, observe_attempt):
         attempt = ModelRequest()
         body = payload if include_options else {key: value for key, value in payload.items() if key != "stream_options"}
         try:
-            try:
-                response = http(url, headers=headers, body=json.dumps(body, ensure_ascii=False).encode(),
-                                timeout=MODEL_READ_TIMEOUT)
-            except HTTPError as error:
-                with error:
-                    if error.headers is not None:
-                        attempt.feedback_id = error.headers.get("X-VLLM-Feedback-ID")
-                    status = error.code
-                    if include_options and status in (400, 422) and b"stream_options" in error.read(4096).lower():
-                        continue
-                reasons = {
-                    401: "Проверьте ключ API.", 403: "Проверьте права доступа к модели.",
-                    404: "Проверьте URL API и имя модели.", 429: "Провайдер ограничил частоту запросов."
-                }
-                note = reasons.get(status, "Провайдер отклонил запрос к модели.")
-                raise ValueError(f"HTTP {status}. {note}") from None
-            with response:
-                attempt.feedback_id = response.headers.get("X-VLLM-Feedback-ID")
-                yield response, attempt
+            with observing() as exchange:
+                try:
+                    response = http(url, headers=headers, body=json.dumps(body, ensure_ascii=False).encode(),
+                                    timeout=MODEL_READ_TIMEOUT)
+                except HTTPError as error:
+                    with error:
+                        if error.headers is not None:
+                            attempt.feedback_id = error.headers.get("X-VLLM-Feedback-ID")
+                        status = error.code
+                        failure = error.read(4096 if include_options and status in (400, 422) else 65_536)
+                        if exchange:
+                            exchange.packet(failure, 'http_error')
+                        if include_options and status in (400, 422) and b"stream_options" in failure.lower():
+                            continue
+                    reasons = {
+                        401: "Проверьте ключ API.", 403: "Проверьте права доступа к модели.",
+                        404: "Проверьте URL API и имя модели.", 429: "Провайдер ограничил частоту запросов."
+                    }
+                    note = reasons.get(status, "Провайдер отклонил запрос к модели.")
+                    raise ValueError(f"HTTP {status}. {note}") from None
+                with response:
+                    attempt.feedback_id = response.headers.get("X-VLLM-Feedback-ID")
+                    yield response, attempt
             return
         finally:
             observe_attempt(asdict(attempt))
@@ -170,7 +179,10 @@ def completion(profile, messages, tools, cancelled, delta, observe_attempt=lambd
         if cancelled.is_set():
             raise InterruptedError()
         if response.headers.get_content_type() == "application/json":
-            packet = json.load(response)
+            raw = response.read()
+            if exchange := ATTEMPT.get():
+                exchange.packet(raw)
+            packet = json.loads(raw)
             check_packet(packet)
             choice = packet["choices"][0]
             message = choice["message"]
@@ -341,11 +353,18 @@ def tool_feedback(name, result, error):
 def run(profile, messages, tools, execute, emit, cancelled, *,
         limit=TOOL_LIMIT, pending=None, save=lambda *_: None, prepare=lambda *_: None, resume_tools=(),
         preference=None, question="", context_stalled=None, failed_calls=None, tool_results=None,
-        tool_correction=None):
+        tool_correction=None, pii=None, prepare_arguments=None, supplements=None):
     system = messages[0] if messages and messages[0]["role"] == "system" else None
     messages = list(messages[1:] if system else messages)
     prefix = [message for message in (system, preference) if message is not None]
-    context = ContextWindow(profile, tools, question, prefix, provider_counter(profile))
+    raw_system, raw_preference = system, preference
+    tool_tags = set()
+    if pii:
+        prefix = [pii.message(message) for message in prefix]
+        messages = [pii.message(message) for message in messages]
+        tools, tool_tags = pii.tools(tools)
+        question = pii.text(question)
+    context = ContextWindow(profile, tools, question, prefix, provider_counter(profile), pii.wire if pii else None)
     if context_stalled and context_stalled.get("profile") == context.profile:
         context.stalled = context_stalled.get("fingerprint")
     pending = list(pending or [])
@@ -367,11 +386,20 @@ def run(profile, messages, tools, execute, emit, cancelled, *,
         if cancelled.is_set():
             raise InterruptedError()
         if not pending:
+            items = supplements() if supplements else []
+            if items:
+                for item in items:
+                    addition = {"role": "user", "content": item['text'], '_supplement': item['id']}
+                    messages.append(pii.message(addition) if pii else addition)
+                checkpoint('supplement', {'items': items})
+                emit('supplement', {'items': [{'id': item['id']} for item in items]})
             if tool_correction:
                 instruction = (tool_correction + " Продолжи исследование по фактическим результатам инструментов. "
                                "Используй уже найденные данные для следующего шага.")
-                rules = (system["content"] + "\n" if system else "") + instruction
-                context.prefix = [{"role": "system", "content": rules}, *([preference] if preference else [])]
+                rules = (raw_system["content"] + "\n" if raw_system else "") + instruction
+                context.prefix = [{"role": "system", "content": rules}, *([raw_preference] if raw_preference else [])]
+                if pii:
+                    context.prefix = [pii.message(message) for message in context.prefix]
             else:
                 context.prefix = prefix
             messages, usage = context.prepare(messages)
@@ -383,9 +411,14 @@ def run(profile, messages, tools, execute, emit, cancelled, *,
                              "личный промпт или вложения либо выберите модель с большим окном.")
             if cancelled.is_set():
                 raise InterruptedError()
-            stream = ReplyStream(lambda text: emit("text", {"text": text}))
-            answer = completion(profile, [*context.prefix, *messages], tools, cancelled, stream.write,
-                                lambda details: checkpoint("model_request", details))
+            outgoing = [*context.prefix, *messages]
+            allowed = pii.visible(outgoing, tools, tool_tags) if pii else set()
+            publish = lambda text: emit("text", {"text": text})
+            decoded_stream = pii.reply_stream(allowed, publish) if pii else None
+            stream = ReplyStream(decoded_stream.write if decoded_stream else publish)
+            with linked_supplements(tuple(message['_supplement'] for message in messages if '_supplement' in message)):
+                answer = completion(profile, pii.wire(outgoing) if pii else outgoing, tools, cancelled, stream.write,
+                                    lambda details: checkpoint("model_request", details))
             if actual := getattr(answer, "prompt_tokens", None):
                 context_event({**usage, "input": actual, "source": "provider"})
             calls = answer.get("tool_calls") or []
@@ -414,9 +447,13 @@ def run(profile, messages, tools, execute, emit, cancelled, *,
                     answer["content"] = None
             else:
                 stream.flush()
+                if decoded_stream:
+                    decoded_stream.flush()
             tool_correction = None
-            messages.append(answer)
-            pending = [{"call": call, "step": secrets.token_hex(12), "started": False} for call in calls]
+            messages.append(pii.model_reply(answer, allowed) if pii else answer)
+            pending = [{"call": {"id": call["id"], "function": {"name": call["function"]["name"],
+                        "arguments": call["function"].get("arguments", "")}}, "step": secrets.token_hex(12), "started": False,
+                        **({"pii_allowed": sorted(allowed)} if pii else {})} for call in calls]
             checkpoint("model", step_info, finished=not calls)
             if not pending:
                 return [*([system] if system else []), *messages]
@@ -433,8 +470,10 @@ def run(profile, messages, tools, execute, emit, cancelled, *,
                 args = json.loads(raw or "{}")
                 if not isinstance(args, dict):
                     raise ValueError("Аргументы должны быть объектом JSON.")
+                visible_args = prepare_arguments(name, args, set(current.get("pii_allowed", ()))) if prepare_arguments else args
             except ValueError as error:
                 args = {"error": str(error)}
+                visible_args = args
                 failed = True
             else:
                 failed = False
@@ -450,7 +489,7 @@ def run(profile, messages, tools, execute, emit, cancelled, *,
                 if not current["started"]:
                     count += 1
                     current["started"] = True
-                    payload = {"id": step, "provider_id": call["id"], "name": name, "args": args}
+                    payload = {"id": step, "provider_id": call["id"], "name": name, "args": visible_args}
                     if failed:
                         payload["invalid_arguments"] = raw
                     checkpoint("tool", payload)
@@ -468,7 +507,7 @@ def run(profile, messages, tools, execute, emit, cancelled, *,
                             result["execution_unknown"] = True
                             result["error"] = "Этот код уже был отправлен, его результат неизвестен."
                     else:
-                        result = execute(name, args)
+                        result = execute(name, visible_args)
                 except (ValueError, OSError, HTTPException, KeyError, TypeError) as exc:
                     error = exc
                     result = exc.result if isinstance(exc, MCPToolError) else {"error": str(exc)}
@@ -489,17 +528,20 @@ def run(profile, messages, tools, execute, emit, cancelled, *,
                 # Successful execution or a new session can change the Python state.
                 failed_calls = {key: entry for key, entry in failed_calls.items()
                                 if entry["tool"] != "rlm_execute" or entry.get("execution_unknown")}
-            model_result = preview_result(name, feedback, question)
+            tags = set()
+            model_feedback = pii.data(feedback, tags) if pii else feedback
+            model_result = preview_result(name, model_feedback, question)
             output = json.dumps(model_result, ensure_ascii=False)
             display = shown if shown is not None else result
             full = display
-            if shown is None and model_result != result:
-                display = model_result
+            if shown is None and (model_result != model_feedback or feedback != result):
+                display = preview_result(name, feedback, question)
             preview = json.dumps(display, ensure_ascii=False)
             if shown is None and len(preview) > 14500:
                 display = {"truncated": True, "excerpt": preview[:14000]}
             pending.pop(0)
-            messages.append({"role": "tool", "tool_call_id": call["id"], "content": output})
+            message = {"role": "tool", "tool_call_id": call["id"], "content": output}
+            messages.append(pii.mark(message, tags) if pii else message)
             payload = {"id": step, "result": display, "error": failed}
             if display != full:
                 payload["has_full_result"] = True
@@ -514,6 +556,9 @@ def run(profile, messages, tools, execute, emit, cancelled, *,
 
 
 def verify_model(profile, cancelled):
+    from .pii_payload import PiiPayload
+    from .pii_vault import Vault
+
     value = "AN-" + secrets.token_hex(5)
     used = False
     def execute(name, args):
@@ -525,6 +570,6 @@ def verify_model(profile, cancelled):
     tools = [schema("read_control", "Прочитать случайное контрольное значение",
                     {"type": "object", "properties": {}, "additionalProperties": False})]
     output = run(profile, [{"role": "user", "content": "Вызови read_control и верни точное значение поля control."}],
-                 tools, execute, lambda *_: None, cancelled)
+                 tools, execute, lambda *_: None, cancelled, pii=PiiPayload(Vault()))
     if not used or value not in output[-1]["content"]:
         raise ValueError("Модель не использовала контрольный результат инструмента.")

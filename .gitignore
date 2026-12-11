@@ -8,3 +8,5 @@ dist/
 build/
 *.spec
 !/AnalitikWorkspace.spec
+/resources/pii/*.tar
+/resources/pii/tessdata/*.traineddata

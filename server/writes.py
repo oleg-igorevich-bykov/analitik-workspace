@@ -1,5 +1,6 @@
 """Persist and resolve proposals for a single change in the selected 1C base."""
 
+from hashlib import sha256
 import json
 import math
 import re
@@ -63,6 +64,8 @@ def arguments(raw):
 
 class Writes:
     def __init__(self, app, recover=False):
+        from .history_storage import stable_order
+
         self.app = app
         self.db = app.db
         with self.db() as db:
@@ -70,13 +73,14 @@ class Writes:
                        "thread TEXT NOT NULL, turn TEXT NOT NULL, step TEXT NOT NULL, binding TEXT NOT NULL, "
                        "status TEXT NOT NULL, data TEXT NOT NULL)")
             db.execute("CREATE INDEX IF NOT EXISTS writes_by_thread ON write_proposals(scope, thread, turn, step)")
+            stable_order(db, 'write_proposals')
             if recover:
                 for record in self._list(db, "status='applying'"):
                     self._result(db, record, "unknown", UNKNOWN)
 
     def _list(self, db, where, params=()):
         rows = db.execute("SELECT id, scope, turn, step, binding, status, data FROM write_proposals WHERE " + where
-                          + " ORDER BY rowid", params)
+                          + " ORDER BY order_seq", params)
         return [{**json.loads(data), "id": key, "scope": scope, "turn": turn, "step": step,
                  "binding": binding, "status": status} for key, scope, turn, step, binding, status, data in rows]
 
@@ -93,6 +97,7 @@ class Writes:
         return {"id": record["id"], "base": record["base"], "target": record["target"], "user": record["user"],
                 "operation": request["operation"], "object": request["object"], "ref": request["ref"], "count": 1,
                 "before": record["before"], "after": record["after"], "status": record["status"],
+                **({'message': UNKNOWN} if record['status'] == 'unknown' and 'message' not in record else {}),
                 **{key: record[key] for key in ("message", "label", "replacement_id") if key in record},
                 **({"inspection": {"exists": inspection["exists"], "current": inspection["current"]},
                     "retry_available": record["status"] == "unknown" and Writes._unchanged(record)} if inspection else {})}
@@ -134,6 +139,7 @@ class Writes:
         return result
 
     def _preview(self, scope, thread, turn, step, binding, request, *, replaces=None, replaces_id=None):
+        self.app.storage.require_space(65_536)
         preview = self._command("preview_change", request)
         if (not isinstance(preview.get("version"), str) or not preview["version"]
                 or not isinstance(preview.get("user"), str)
@@ -143,14 +149,16 @@ class Writes:
                 "request": request, **{key: preview[key] for key in ("version", "user", "before", "after")}}
         if isinstance(preview.get("label"), str) and preview["label"]:
             info["label"] = preview["label"]
-        if replaces or replaces_id:
+        if replaces_id or replaces and not replaces.get('retained'):
             info["replaces_id"] = replaces["id"] if replaces else replaces_id
         card = self._card({**info, "id": uuid.uuid4().hex, "status": "pending"})
         with self.db() as db:
-            db.execute("INSERT INTO write_proposals VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)",
+            db.execute("INSERT INTO write_proposals(id,scope,thread,turn,step,binding,status,data) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)",
                        (card["id"], scope, thread, turn, step, binding, dump(info)))
             self.app.journal._event(db, turn, "write_proposal", card)
-            if replaces:
+            if replaces and replaces.get('retained'):
+                db.execute('DELETE FROM write_retention WHERE id=?', (replaces['id'],))
+            elif replaces:
                 details = {"replacement_id": card["id"]}
                 status = replaces["status"]
                 if status == "unknown":
@@ -221,6 +229,18 @@ class Writes:
                     raise ValueError("Завершите проверку исходной записи под учётной записью, начавшей операцию.")
                 replaces = item
             ref = prior["ref"]
+        if request['operation'] == 'create':
+            signature = sha256(self._create_values(request).encode()).hexdigest()
+            retained = db.execute('SELECT id,scope,binding,ref FROM write_retention WHERE object=? AND signature=?',
+                                  (request['object'].casefold(), signature)).fetchall()
+            for key, scope, original_binding, original_ref in retained:
+                if json.loads(original_binding)[0] != base:
+                    continue
+                if original_binding != binding or scope != self.app.scope:
+                    raise ValueError('Завершите проверку исходной записи под учётной записью, начавшей операцию.')
+                if ref and ref != original_ref:
+                    raise ValueError('Сохраните UUID первой операции при повторном предложении.')
+                ref, replaces = original_ref, {'id': key, 'retained': True}
         return ref, replaces
 
     def _set(self, db, record, status, **details):
@@ -242,7 +262,11 @@ class Writes:
 
     def _decide(self, thread, proposal, decision, binding):
         scope = self.app.scope
+        if decision in {'confirm', 'inspect'}:
+            self.app.storage.require_space(65_536)
         with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            self.app.check_thread(thread, mutable=True, db=db)
             records = self._list(db, "scope=? AND thread=? AND id=?", (scope, thread, proposal))
             records = [record for record in records if record["binding"] == binding or (decision == "cancel"
                        and json.loads(record["binding"])[0] == json.loads(binding)[0])]
@@ -278,7 +302,7 @@ class Writes:
             if (type(inspection.get("exists")) is not bool or not isinstance(inspection.get("current"), dict)
                     or not isinstance(inspection.get("version"), str)):
                 raise ValueError("1С не вернула состояние объекта.")
-            with self.db() as db:
+            with self.app.db(reserve=True) as db:
                 self.app.journal._event(db, record["turn"], "write_inspection", {"id": proposal, **inspection})
                 return self._set(db, record, "unknown", inspection=inspection)
 
@@ -293,8 +317,20 @@ class Writes:
             message = str(answer.get("message") or messages[status])[:800]
         except (OSError, TypeError, ValueError):
             status, message = "unknown", UNKNOWN
-        with self.db() as db:
-            card = self._result(db, record, status, message)
+        try:
+            with self.app.db(reserve=True) as db:
+                card = self._result(db, record, status, message)
+        except ValueError as error:
+            from .history_storage import HistoryFull
+
+            if not isinstance(error, HistoryFull):
+                raise
+            try:
+                with self.app.db(reserve=True) as db:
+                    db.execute("UPDATE write_proposals SET status='unknown' WHERE id=? AND status='applying'", (proposal,))
+            except HistoryFull:
+                pass
+            return self._card({**record, 'status': 'unknown', 'message': UNKNOWN})
         if status == "stale":
             try:
                 self._preview(scope, thread, record["turn"], record["step"], binding, record["request"],

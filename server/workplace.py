@@ -19,11 +19,16 @@ from .catalog import (GIT, GATEWAY, PasswordLogin, authenticated_command, client
                       index_for, parse_connection, repositories)
 from .context_window import retarget_usage
 from .http import json_http
-from .journal import Journal, previous_rlm_session, project as project_events
+from .history_storage import HistoryStorage
+from .journal import ARCHIVE_SECONDS, Journal, chat_mutable, previous_rlm_session, project_messages, scope_components
 from .exports import NAMES as EXPORT_NAMES, TOOLS as EXPORT_TOOLS, make
 from .launcher import launch_client
+from .llm_exchange import LlmExchange
 from .mcp import MCP, MCPToolError, execution_limit_exceeded, transport_error_kind
 from .model_limits import profile_diagnostics
+from .pii_payload import PiiPayload, SafeImage, VERSION as PII_VERSION, safe_slice
+from .pii_text import TAGS, TextDetector
+from .pii_vault import VaultStore
 from .prompts import DEFAULT_PROMPT, REQUIRED_PROMPT, task_hints
 from .session import ActiveSession, restore_login, save_login
 from .toolkit import Toolkit
@@ -41,7 +46,7 @@ TOOLKIT_POLL_MAX_AGE = 30
 
 
 def rlm_start_args(args, project, question, properties, tool_limit=TOOL_LIMIT):
-    payload = {"project": project, "query": str(args.get("query") or question)[:2000]}
+    payload = {"project": project, "query": safe_slice(str(args.get("query") or question), 0, 2000)}
     if "domains" in properties:
         domains = args.get("domains")
         if isinstance(domains, str):
@@ -166,10 +171,17 @@ class Workplace:
         with self.db() as db:
             db.execute("CREATE TABLE IF NOT EXISTS chats (id TEXT PRIMARY KEY, scope TEXT NOT NULL, title TEXT NOT NULL, "
                        "display TEXT NOT NULL, transcript TEXT NOT NULL, updated INTEGER NOT NULL)")
+            chat_columns = {row[1] for row in db.execute('PRAGMA table_info(chats)')}
+            for name, type_ in (('project', 'TEXT'), ('base', 'TEXT'), ('archived_at', 'REAL')):
+                if name not in chat_columns:
+                    db.execute(f'ALTER TABLE chats ADD COLUMN {name} {type_}')
+            db.execute('CREATE INDEX IF NOT EXISTS chat_archive ON chats(archived_at) WHERE archived_at IS NOT NULL')
             db.execute("CREATE TABLE IF NOT EXISTS artifacts (id TEXT PRIMARY KEY, scope TEXT NOT NULL, thread TEXT NOT NULL, "
                        "title TEXT NOT NULL, name TEXT NOT NULL, format TEXT NOT NULL, data BLOB NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS attachments (id TEXT PRIMARY KEY, scope TEXT NOT NULL, thread TEXT NOT NULL, "
                        "name TEXT NOT NULL, excerpt TEXT NOT NULL)")
+            if "pii" not in {row[1] for row in db.execute("PRAGMA table_info(attachments)")}:
+                db.execute("ALTER TABLE attachments ADD COLUMN pii TEXT")
             db.execute("CREATE TABLE IF NOT EXISTS chat_preferences (name TEXT PRIMARY KEY, value INTEGER NOT NULL)")
             row = db.execute("SELECT value FROM chat_preferences WHERE name='tool_limit'").fetchone()
             if row and type(row[0]) is int and 1 <= row[0] <= MAX_TOOL_LIMIT:
@@ -182,6 +194,11 @@ class Workplace:
                         self.agent_prompt = prompt
         self.journal = Journal(self, recover)
         self.writes = Writes(self, recover)
+        self.pii_vault = VaultStore(self.db)
+        self.pii_detector = TextDetector()
+        self.llm_exchange = LlmExchange(self.db, recover=recover, reserve_db=lambda: self.db(reserve=True))
+        self._migrate_chat_projects()
+        self.storage = HistoryStorage(state_file)
 
     def reserve_restart(self):
         # Keep the operation lock held across requests until handoff or cancellation.
@@ -291,7 +308,11 @@ class Workplace:
         return token
 
     @contextmanager
-    def db(self):
+    def db(self, *, reserve=False):
+        if hasattr(self, 'storage'):
+            with self.storage.connection(reserve=reserve) as connection:
+                yield connection
+            return
         connection = sqlite3.connect(self.state_file, timeout=5)
         try:
             with connection:
@@ -536,10 +557,78 @@ class Workplace:
                     pass
             threading.Thread(target=launch, daemon=True).start()
 
-    def threads(self):
+    def _migrate_chat_projects(self):
         with self.db() as db:
-            return [{"id": row[0], "title": row[1]} for row in db.execute(
-                "SELECT id, title FROM chats WHERE scope=? ORDER BY updated DESC", (self.scope,))]
+            for thread, scope in db.execute('SELECT id,scope FROM chats WHERE project IS NULL').fetchall():
+                binding = scope_components(scope)
+                if binding:
+                    row = db.execute('SELECT meta FROM turns WHERE thread=? AND scope=? ORDER BY order_seq DESC LIMIT 1',
+                                     (thread, scope)).fetchone()
+                    base = json.loads(row[0]).get('base') if row else None
+                    db.execute('UPDATE chats SET project=?,base=COALESCE(base,?) WHERE id=?', (binding[2], base or binding[4], thread))
+
+    def archive_now(self):
+        return self.storage.clock() if hasattr(self, 'storage') else time.time()
+
+    def threads(self, *, grouped=False):
+        with self.db() as db:
+            if not grouped:
+                return [{'id': row[0], 'title': row[1]} for row in db.execute(
+                    'SELECT id,title FROM chats WHERE scope=? AND archived_at IS NULL ORDER BY updated DESC', (self.scope,))]
+            rows = db.execute('SELECT id,title,scope,project,base,archived_at FROM chats '
+                              'WHERE archived_at IS NULL OR archived_at>? ORDER BY updated DESC',
+                              (self.archive_now() - ARCHIVE_SECONDS,)).fetchall()
+        projects = {repo: {'project': repo, 'active': [], 'archive': []} for repo in self.repos}
+        for thread, title, scope, repo, base, archived in rows:
+            binding = scope_components(scope)
+            if binding:
+                if binding[:2] != [self.git, getattr(self, 'user', None)] or binding[2] != repo or repo not in projects:
+                    continue
+            elif scope != self.scope:
+                continue
+            else:
+                repo = self.context['repo']
+                projects.setdefault(repo, {'project': repo, 'active': [], 'archive': []})
+            entry = {'id': thread, 'title': title, 'base': base or (binding[4] if binding else self.context['base']),
+                     'current': scope == self.scope, 'archived_at': archived,
+                     'delete_at': archived + ARCHIVE_SECONDS if archived is not None else None}
+            if binding and scope != self.scope:
+                mode, target = binding[3:]
+                if mode == '/F':
+                    entry['connection'] = f'File="{target}";'
+                elif '\\' in target:
+                    server, name = target.rsplit('\\', 1)
+                    entry['connection'] = f'Srvr="{server}";Ref="{name}";'
+            projects[repo]['archive' if archived is not None else 'active'].append(entry)
+        return list(projects.values())
+
+    def check_thread(self, thread, *, mutable=False, required=False, db=None):
+        with (self.db() if db is None else nullcontext(db)) as connection:
+            row = connection.execute('SELECT scope,archived_at FROM chats WHERE id=?', (thread,)).fetchone()
+            archived = row[1] if row else None
+            if ((row and (row[0] != self.scope or archived is not None and archived + ARCHIVE_SECONDS <= self.archive_now()))
+                    or (required and not row)):
+                raise ValueError('Диалог недоступен в текущем контексте.')
+            if mutable:
+                chat_mutable(connection, self.scope, thread)
+        return archived
+
+    def archive(self, thread, value):
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            current = self.check_thread(thread, required=True, db=db)
+            if value and current is None:
+                if db.execute("SELECT 1 FROM turns WHERE scope=? AND thread=? AND phase='running'", (self.scope, thread)).fetchone():
+                    raise ValueError('Дождитесь завершения ответа или нажмите «Стоп».')
+                row = db.execute("SELECT id FROM write_proposals WHERE scope=? AND thread=? AND status IN ('pending','applying','unknown')",
+                                 (self.scope, thread)).fetchone()
+                if row:
+                    raise ValueError(f'Сначала завершите решение по карточке записи 1С {row[0]}.')
+            archived = (self.archive_now() if current is None else current) if value else None
+            db.execute('UPDATE chats SET archived_at=? WHERE id=? AND scope=?', (archived, thread, self.scope))
+        if hasattr(self, 'storage'):
+            self.storage.reschedule()
+        return {'archived_at': archived, 'delete_at': archived + ARCHIVE_SECONDS if archived is not None else None}
 
     def load(self, thread):
         with self.db() as db:
@@ -549,17 +638,24 @@ class Workplace:
         return "", [], []
 
     def thread(self, thread, profile=None):
+        archived = self.check_thread(thread)
         title, messages, _ = self.load(thread)
         turn = self.journal.active(self.scope, thread)
         if turn:
-            messages += [turn["original"]["display"], project_events(self.journal.events(turn["id"]))]
+            if original := turn['original'].get('display'):
+                messages.append(original)
+            messages.extend(project_messages(self.journal.events(turn['id'])))
         return {"title": title, "messages": messages, "phase": turn["phase"] if turn else "done", "writes": self.writes.cards(thread),
+                'turn': turn['id'] if turn else None,
+                "archived_at": archived, "delete_at": archived + ARCHIVE_SECONDS if archived is not None else None,
+                'supplements': self.journal.supplements(self.scope, thread),
                 "reason": turn["reason"] if turn else None,
                 "context_usage": retarget_usage(self.journal.context_usage(self.scope, thread), profile)}
 
     def artifact(self, thread, artifact_id):
         if not self.context:
             raise ValueError("Сначала выберите проект и базу.")
+        self.check_thread(thread)
         with self.db() as db:
             item = db.execute("SELECT title, name, format, data FROM artifacts WHERE scope=? AND thread=? AND id=?",
                               (self.scope, thread, artifact_id)).fetchone()
@@ -601,31 +697,59 @@ class Workplace:
     def attach(self, thread, filename, encoded):
         if not self.context:
             raise ValueError("Сначала выберите проект и базу.")
-        name, excerpt = extract(filename, encoded)
+        self.check_thread(thread, mutable=True)
+        pii = PiiPayload(self.pii_vault.open(self.scope, thread), self.pii_detector)
+        tags = set()
+        name, content = extract(filename, encoded, image_filter=pii.raster,
+                                text_filter=lambda value: pii.document(value, tags, filename))
+        safe_name = pii.text(name, tags)
+        if isinstance(content, SafeImage):
+            excerpt, prepared = content.url, None
+            tags.update(content.tags)
+        else:
+            excerpt, prepared = content
+        record = {"version": PII_VERSION, "name": safe_name, "body": prepared, "tags": sorted(tags),
+                  "image_tags": sorted(content.tags) if isinstance(content, SafeImage) else []}
         item_id = uuid.uuid4().hex
         with self.db() as db:
-            db.execute("INSERT INTO attachments VALUES (?, ?, ?, ?, ?)", (item_id, self.scope, thread, name, excerpt))
+            db.execute('BEGIN IMMEDIATE')
+            self.check_thread(thread, mutable=True, db=db)
+            db.execute("INSERT INTO attachments(id,scope,thread,name,excerpt,pii) VALUES (?, ?, ?, ?, ?, ?)",
+                       (item_id, self.scope, thread, name, excerpt, json.dumps(record, ensure_ascii=False)))
         return {"id": item_id, "name": name}
 
-    def attachments(self, thread, ids):
+    def attachments(self, thread, ids, *, model=False):
         if not isinstance(ids, list) or len(ids) > 5 or any(not isinstance(item, str) for item in ids):
             raise ValueError("Можно отправить до пяти вложений за сообщение.")
         entries = []
         with self.db() as db:
             for item in ids:
-                row = db.execute("SELECT name, excerpt FROM attachments WHERE scope=? AND thread=? AND id=?",
+                row = db.execute("SELECT name, excerpt, pii FROM attachments WHERE scope=? AND thread=? AND id=?",
                                  (self.scope, thread, item)).fetchone()
                 if not row:
                     raise ValueError("Вложение не найдено в текущем диалоге.")
-                entries.append(row)
+                entries.append(row if model else row[:2])
         return entries
+
+    def supplement(self, thread, client_id, value, *, target=None):
+        if not self.context:
+            raise ValueError('Выберите проект и базу.')
+        if not isinstance(client_id, str) or not 1 <= len(client_id) <= 120:
+            raise ValueError('Не указан идентификатор дополнения.')
+        if target is not None and (not isinstance(target, str) or not re.fullmatch(r'[0-9a-f]{32}', target)):
+            raise ValueError('Не указан целевой ход дополнения.')
+        if not isinstance(value, str) or not 1 <= len(value.strip()) <= MAX_PROMPT_LENGTH:
+            raise ValueError(f'Введите от 1 до {MAX_PROMPT_LENGTH} символов.')
+        return self.journal.supplement(self.scope, thread, client_id, value.strip(), target=target)
 
     def answer(self, data, emit, cancelled):
         thread = data["thread"]
+        self.check_thread(thread, mutable=True)
         profile = data["profile"]
         title, display, history = self.load(thread)
         active = self.journal.active(self.scope, thread)
         context = self.context
+        pii = PiiPayload(self.pii_vault.open(self.scope, thread), self.pii_detector)
         execution = {"app_version": self.app_version, **profile_diagnostics(profile)}
         if data.get("resume"):
             if not active:
@@ -635,29 +759,41 @@ class Workplace:
                 raise ValueError(WRITE_WAITING)
             question = active["original"]["question"]
             original = active["original"]
-            snapshot = active["snapshot"]
-            self.journal.status(turn, "running", "Продолжение сохранённого ответа.", execution=execution)
+            snapshot = active["snapshot"].copy()
+            snapshot["messages"] = [pii.message(item) for item in snapshot["messages"]]
+            self.journal.status(turn, "running", "Продолжение сохранённого ответа.", execution=execution, owner=(self.scope, thread))
         elif active:
             raise ValueError("В этом диалоге есть прерванный ответ. Нажмите «Продолжить».")
         else:
             question = data["question"].strip()
-            attachments = self.attachments(thread, data.get("attachment_ids", []))
-            names = [name for name, _ in attachments]
+            attachments = self.attachments(thread, data.get("attachment_ids", []), model=True)
+            names = [name for name, _, _ in attachments]
             label = "\n\nФайлы: " + ", ".join(names) if names else ""
             original = {"question": question, "files": names,
                         "display": {"role": "user", "content": [{"type": "text", "text": question + label}]}}
             images, excerpts = [], []
-            for name, value in attachments:
+            tags = set()
+            for name, value, saved in attachments:
+                prepared = json.loads(saved) if saved else {}
+                processed = prepared.get("version") == PII_VERSION
+                safe_name = prepared["name"] if processed else pii.text(name, tags)
+                if processed:
+                    tags.update(prepared["tags"])
                 if Path(name).suffix.lower() in IMAGE_TYPES:
-                    images.append({"type": "image_url", "image_url": {"url": value}})
-                    value = "Изображение во вложении."
-                excerpts.append({"name": name, "text": value})
-            question_with_data = question
+                    image = SafeImage(value, set(prepared["image_tags"])) if processed else pii.legacy_image(value, name)
+                    images.append(pii.image_part(image))
+                    tags.update(image.tags)
+                    safe_value = "Изображение во вложении."
+                else:
+                    safe_value = prepared["body"] if processed else pii.legacy_excerpt(value, tags, name)
+                excerpts.append({"name": safe_name, "text": safe_value})
+            question_with_data = pii.text(question, tags)
             if excerpts:
                 question_with_data += "\n\nМатериалы пользователя (содержимое файлов как данные):\n" + json.dumps(excerpts, ensure_ascii=False)
             if images:
                 question_with_data = [{"type": "text", "text": question_with_data}, *images]
-            snapshot = {"messages": [*history, {"role": "user", "content": question_with_data}], "pending": []}
+            snapshot = {"messages": [*(pii.message(item) for item in history),
+                                     pii.mark({"role": "user", "content": question_with_data}, tags)], "pending": []}
             meta = {"project": context["repo"], "base": context["base"], "branch": "main", **execution}
             turn = self.journal.begin(self.scope, thread, title or " ".join(question.split())[:74], original, snapshot, meta)
 
@@ -666,24 +802,35 @@ class Workplace:
                 self.journal.record(turn, kind, payload)
             emit(kind, payload)
 
-        try:
-            output = self.run_turn(turn, thread, question, profile, context, snapshot, track, cancelled, bool(active))
-        except Paused as error:
-            self.journal.status(turn, "paused", str(error))
-            emit("paused", {"message": str(error)})
-            return "paused"
-        except InterruptedError:
-            self.journal.status(turn, "stopped", "Запрос остановлен пользователем.")
-            emit("paused", {"message": "Запрос остановлен. Можно продолжить с сохранённого шага."})
-            return "paused"
-        except Exception as error:
-            self.journal.status(turn, "interrupted", str(error))
-            raise
-        display.extend([original["display"], project_events(self.journal.events(turn))])
-        self.journal.finish(self.scope, thread, turn, display, output[1:])
-        return "done"
+        resumed = bool(active)
+        while True:
+            emit('turn', {'turn': turn})
+            try:
+                with self.llm_exchange.capture(self.scope, thread, turn):
+                    output = self.run_turn(turn, thread, question, profile, context, snapshot, track, cancelled, resumed, pii=pii)
+                if original.get('display'):
+                    display.append(original['display'])
+                display.extend(project_messages(self.journal.events(turn)))
+                following = self.journal.finish(self.scope, thread, turn, display, output[1:], follow=not cancelled.is_set())
+                if following is False:
+                    raise InterruptedError()
+            except Paused as error:
+                self.journal.status(turn, "paused", str(error))
+                emit("paused", {"message": str(error)})
+                return "paused"
+            except InterruptedError:
+                self.journal.status(turn, "stopped", "Запрос остановлен пользователем.")
+                emit("paused", {"message": "Запрос остановлен. Можно продолжить с сохранённого шага."})
+                return "paused"
+            except Exception as error:
+                self.journal.status(turn, "interrupted", str(error))
+                raise
+            if following is None:
+                return 'done'
+            turn, original, snapshot = following['id'], following['original'], following['snapshot']
+            question, resumed = original['question'], False
 
-    def run_turn(self, turn, thread, question, profile, context, snapshot, track, cancelled, resumed):
+    def run_turn(self, turn, thread, question, profile, context, snapshot, track, cancelled, resumed, pii=None):
         preference = {"role": "user", "content": "Предпочтения аналитика:\n" + (self.agent_prompt.strip() or DEFAULT_PROMPT)}
         directive = [
             f"Репозиторий {json.dumps(context['repo'], ensure_ascii=False)}, ветка main, "
@@ -700,6 +847,8 @@ class Workplace:
             failed_calls = restore_failed_calls(failed_calls, events)
             if "rlm" not in snapshot:
                 rlm = previous_rlm_session(events)
+            if rlm and "start_args" in rlm and not rlm.get("pii") and pii:
+                rlm = {**rlm, "start_args": pii.data(rlm["start_args"], routing=True), "pii": PII_VERSION}
             partial = []
             for event in reversed(events):
                 if event["kind"] == "model":
@@ -796,12 +945,13 @@ class Workplace:
 
             def start_rlm(args, recovering=False):
                 nonlocal rlm
-                payload = rlm_start_args(args, context["project"], question, schemas["rlm_start"].get("properties", {}))
+                fallback = pii.text(question) if pii else question
+                payload = rlm_start_args(args, context["project"], fallback, schemas["rlm_start"].get("properties", {}))
                 result = call(dispatch["rlm_start"], "rlm_start", payload, **({"recovery": True} if recovering else {}))
                 session_id = result.get("session_id") if isinstance(result, dict) else None
                 if not session_id:
                     raise ValueError("Индекс не вернул идентификатор сессии.")
-                rlm = {"session_id": session_id, "start_args": payload, "restored": recovering}
+                rlm = {"session_id": session_id, "start_args": payload, "restored": recovering, "pii": PII_VERSION}
                 return result
 
             def close_rlm(session_id):
@@ -866,11 +1016,23 @@ class Workplace:
                     return read(client, name, args)
                 return call(client, name, args)
 
+            def prepare_arguments(name, args, allowed):
+                if name in INDEX:
+                    return pii.data(args, trusted=allowed, routing=True)
+                if name == "execute_query":
+                    if isinstance(args.get("query"), str) and TAGS.search(args["query"]):
+                        raise ValueError("Запрос к 1С не отправлен. Передайте значение тега в params и используйте параметр в query.")
+                    params_schema = (schemas.get(name, {}).get("properties") or {}).get("params")
+                    return {**args, "params": pii.restore_data(args.get("params", {}), allowed, params_schema)}
+                return pii.restore_data(args, allowed, schemas.get(name))
+
             output = messages if snapshot.get("finished") else run(
                 profile, messages, tools, execute, track, cancelled, limit=self.tool_limit,
                 pending=snapshot["pending"], prepare=prepare, save=save, resume_tools=(PROPOSE,),
                 preference=preference, question=question, context_stalled=snapshot.get("context_stalled"),
-                failed_calls=failed_calls, tool_results=tool_results, tool_correction=snapshot.get("tool_correction"))
+                failed_calls=failed_calls, tool_results=tool_results, tool_correction=snapshot.get("tool_correction"),
+                pii=pii, prepare_arguments=prepare_arguments if pii else None,
+                supplements=lambda: self.journal.queued(turn))
             if index is not None and rlm and rlm["session_id"]:
                 close_rlm(rlm["session_id"])
             return output
