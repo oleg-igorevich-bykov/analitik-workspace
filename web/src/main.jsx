@@ -944,7 +944,7 @@ function App() {
     }} /> : <div className="workspace">
       <aside><div className="app-heading"><AppName version={state.app_version} />{updatePanel}</div>
         <button className="new" disabled={busy || offline} onClick={reset}><Icon name="plus" />Новый чат</button>
-        <nav aria-label="История чатов">{threads.map(group=><details key={group.project} open={group.project === context.repo || undefined}>
+        <nav aria-label="История чатов">{threads.filter(group=>group.project === context.repo).map(group=><details key={group.project} open>
           <summary>{group.project}</summary>
           {group.active.map(item=><button type="button" key={item.id} disabled={busy || offline}
             aria-current={item.id === thread ? "page" : undefined} onClick={()=>selectChat(group.project,item)}>
